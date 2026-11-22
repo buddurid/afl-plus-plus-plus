@@ -26,6 +26,16 @@ from .json_parse import extract_json
 # Provider status codes worth retrying: gateway/origin failures and throttling.
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 522, 524}
 
+# A 400 naming one of these parameters means the provider refuses it outright
+# rather than disliking its value, so the call is retried with it removed.
+# Reasoning endpoints commonly pin temperature (Kimi: "only 1 is allowed") or
+# reject sampling knobs entirely.
+_UNSUPPORTED_PARAM_HINTS = {
+    "temperature": ("temperature",),
+    "top_p": ("top_p",),
+    "response_format": ("response_format", "json_object", "json mode"),
+}
+
 
 def _now() -> float:
     return time.monotonic()
@@ -51,6 +61,10 @@ class LLM:
         )
         self.model = CONFIG.openai_model
         self.models = _model_chain()
+        # Parameters this provider has rejected outright. Learned on the first
+        # 400 and then omitted from every later request, so one probe call
+        # costs us a retry instead of failing every call for the whole run.
+        self._unsupported: set[str] = set()
 
     # --- single completion -------------------------------------------------
 
@@ -122,19 +136,49 @@ class LLM:
 
         A status we cannot read (connection reset, no response object) is
         treated as retryable — those are the gateway failures, not bad requests.
+        A 400 that names an unsupported parameter is retried once without it.
         """
         last: Exception | None = None
         for i in range(max(1, attempts)):
+            call_kwargs = self._strip_unsupported(kwargs)
             try:
-                return self._client.chat.completions.create(**kwargs)
+                return self._client.chat.completions.create(**call_kwargs)
             except Exception as e:  # noqa: BLE001 - provider errors are opaque
                 status = getattr(getattr(e, "response", None), "status_code", None)
+
+                # The provider refuses a parameter outright: drop it and retry
+                # immediately. This does not consume an attempt, because
+                # nothing about the request was transiently wrong.
+                if status == 400 and self._learn_unsupported(e, call_kwargs):
+                    continue
+
                 retryable = status in RETRYABLE_STATUS or status is None
                 if not retryable or i == attempts - 1:
                     raise
                 last = e
                 time.sleep(CONFIG.llm_retry_backoff * (i + 1))
         raise last  # pragma: no cover - loop always returns or raises
+
+    def _strip_unsupported(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """A copy of `kwargs` without parameters this provider has rejected."""
+        if not self._unsupported:
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k not in self._unsupported}
+
+    def _learn_unsupported(self, error: Exception, kwargs: dict[str, Any]) -> bool:
+        """Record a parameter the provider rejected. True if one was found.
+
+        Only reports True when the parameter was actually in this request,
+        so an unrelated 400 still surfaces as an error instead of looping.
+        """
+        message = str(error).lower()
+        for param, hints in _UNSUPPORTED_PARAM_HINTS.items():
+            if param in self._unsupported or param not in kwargs:
+                continue
+            if any(hint in message for hint in hints):
+                self._unsupported.add(param)
+                return True
+        return False
 
     # --- JSON completion ---------------------------------------------------
 

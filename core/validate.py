@@ -13,6 +13,7 @@ import os
 from dataclasses import dataclass
 
 from ..config import CONFIG
+from ..utils.hashing import short_digest
 from .edges import run_showmap
 from .target import gcov_argv
 
@@ -40,9 +41,24 @@ def validate_candidates(candidates, known_edges: set[int],
     accepted: list[tuple[str, frozenset[int]]] = []
     verdicts: list[Verdict] = []
     known = set(known_edges)
+    accepted_paths: set[str] = set()
+    seen: set[bytes] = set()
+    budget = CONFIG.validate_budget
 
-    for i, cand in enumerate(candidates[: CONFIG.validate_budget]):
-        path = os.path.join(staging, f"cand_{i:05d}.bin")
+    for cand in candidates:
+        if len(verdicts) >= budget:
+            break
+        # Identical bytes cannot produce different coverage, so replaying a
+        # duplicate only spends budget. Generators do emit repeats.
+        if cand.data in seen:
+            continue
+        seen.add(cand.data)
+
+        # Content-addressed, not positional: positional names meant a second
+        # validate call in the same cycle reused cand_00000.bin and silently
+        # overwrote the first call's accepted file with different content,
+        # leaving the recorded path pointing at the wrong input.
+        path = os.path.join(staging, f"cand_{short_digest(cand.data)}.bin")
         with open(path, "wb") as fh:
             fh.write(cand.data)
 
@@ -60,11 +76,14 @@ def validate_candidates(candidates, known_edges: set[int],
             verdict = Verdict(path, True, len(new), len(edges), detail)
             known |= new
             accepted.append((path, edges))
+            accepted_paths.add(path)
         else:
             verdict = Verdict(path, False, 0, len(edges), "no new coverage")
 
         verdicts.append(verdict)
-        if not verdict.accepted:
+        # Never delete a path already accepted: content addressing means a
+        # later rejected candidate can resolve to the same filename.
+        if not verdict.accepted and path not in accepted_paths:
             try:
                 os.remove(path)
             except OSError:

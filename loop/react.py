@@ -83,8 +83,6 @@ def run_agentic_cycle(llm, mem: Memory) -> dict:
             if impl is None:
                 observation = {"error": f"unknown tool {name}"}
             else:
-                if name == "generate_inputs":
-                    ctx["generated_total"] = ctx.get("generated_total", 0) + CONFIG.gen_batch_size
                 try:
                     observation = impl(llm, ctx, **args)
                 except Exception as e:  # tool failure must not kill the cycle

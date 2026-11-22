@@ -17,7 +17,9 @@ from ..core import analyze, replay as cover_replay, validate_candidates
 from ..strategy.generation import (generate_for_surface, generate_for_target,
                                    generate_neighbors)
 from ..strategy.mapping import map_coverage, propose_surfaces
-from ..strategy.structured import control_sweep
+from ..strategy.structured import (configured_options,
+                                   control_sweep,
+                                   default_control_field)
 from ..strategy.types import Hypothesis
 from ..utils.scratch import make_scratch_dir
 from .memory import Memory
@@ -146,6 +148,7 @@ def _tool_generate_inputs(llm, ctx: dict, strategy: str = "neighbor", **args) ->
         hyps = ctx.get("hypotheses") or []
         cands = generate_neighbors(llm, snap, hyps)
     ctx.setdefault("candidates", []).extend(cands)
+    ctx["generated_total"] = ctx.get("generated_total", 0) + len(cands)
     return {"generated": len(cands), "strategy": strategy}
 
 
@@ -182,8 +185,6 @@ def _tool_hunt(llm, ctx: dict, max_targets: int | None = None,
     if not targets:
         return {"error": "no dark feature targets with source available"}
 
-    # functions the campaign already reaches (bare names, matching the replay)
-    already_covered = {short_name(f.name) for f in oc.functions if f.count > 0}
     can_replay = cover_replay.available()
 
     known = set(snap.all_edges)
@@ -336,28 +337,6 @@ def _tool_validate(llm, ctx: dict, **args) -> Any:
     }
 
 
-def _configured_options() -> list[int]:
-    """Parse FUZZ_HARNESS_OPTIONS (comma/space list of ints, e.g. '0 1 16 256')."""
-    raw = CONFIG.harness_options
-    out: list[int] = []
-    for tok in raw.replace(",", " ").split():
-        try:
-            out.append(int(tok, 0))
-        except ValueError:
-            continue
-    return out
-
-
-def _default_control_field() -> tuple[int, int]:
-    """Parse FUZZ_HARNESS_CONTROL_FIELD ('offset:width'); default 0:4."""
-    raw = CONFIG.harness_control_field or "0:4"
-    try:
-        off, width = raw.split(":", 1)
-        return int(off), int(width)
-    except (ValueError, AttributeError):
-        return 0, 4
-
-
 def _tool_control_sweep(llm, ctx: dict, option_values: list | None = None,
                         offset: int | None = None, width: int | None = None,
                         **args) -> Any:
@@ -376,7 +355,7 @@ def _tool_control_sweep(llm, ctx: dict, option_values: list | None = None,
     header_bytes = CONFIG.harness_header_bytes
     if header_bytes <= 0:
         return {"error": "no harness header configured (FUZZ_HARNESS_HEADER_BYTES)"}
-    vals = option_values or _configured_options()
+    vals = option_values or configured_options()
     if not vals:
         return {"error": "no option_values given and none configured "
                          "(FUZZ_HARNESS_OPTIONS)"}
@@ -385,12 +364,13 @@ def _tool_control_sweep(llm, ctx: dict, option_values: list | None = None,
     except (TypeError, ValueError):
         return {"error": "option_values must be integers"}
     if offset is None or width is None:
-        doff, dwidth = _default_control_field()
+        doff, dwidth = default_control_field()
         offset = doff if offset is None else offset
         width = dwidth if width is None else width
     cands = control_sweep(snap.top_seeds(CONFIG.harness_sweep_seeds),
                           header_bytes, vals, offset=offset, width=width)
     ctx.setdefault("candidates", []).extend(cands)
+    ctx["generated_total"] = ctx.get("generated_total", 0) + len(cands)
     return {"generated": len(cands), "strategy": "control_sweep",
             "header_bytes": header_bytes, "control_field": f"{offset}:{width}",
             "option_values": vals}

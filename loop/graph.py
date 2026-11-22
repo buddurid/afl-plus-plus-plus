@@ -92,9 +92,6 @@ def make_tool_node(ctx: dict, llm=None):
             if impl is None:
                 result: Any = {"error": f"unknown tool {name}"}
             else:
-                if name == "generate_inputs":
-                    meta["generated_total"] = meta.get("generated_total", 0) + CONFIG.gen_batch_size
-                    ctx["generated_total"] = meta["generated_total"]
                 try:
                     result = impl(_LLMShim(llm), ctx, **args)
                 except Exception as e:
@@ -356,6 +353,6 @@ def run_langgraph_cycle(mem: Memory, thread_id: str | None = None,
         "tool_trace": meta.get("tool_trace", []),
         "accepted": ctx.get("accepted_this_cycle", 0),
         "new_edges": ctx.get("new_edges_this_cycle", 0),
-        "candidates": meta.get("generated_total", 0),
+        "candidates": ctx.get("generated_total", 0),
         "duration_sec": round(time.time() - t0, 1),
     }

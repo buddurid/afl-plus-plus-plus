@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
+import time
 
 from ..config import CONFIG
 from ..core import CoverageSnapshot, Seed
 from ..llm import LLM
+from .encoders import encode_candidate, encoder_name, schema_hint
 from .types import AttackSurface, Candidate, Hypothesis
 
 
@@ -66,45 +69,87 @@ Give exactly {count} inputs.
 TARGET_SYSTEM = """\
 You generate fuzzing inputs that make execution REACH specific uncovered code.
 
-You are given the uncovered functions and their source, the fuzz HARNESS (plus
-the local helpers it #includes — together they DEFINE the input format), and
-corpus inputs that are already format-correct.
+You are given the input format the harness consumes, the uncovered functions
+and their source, and one corpus input that is already format-correct.
 
 Method:
-  1. Read the harness and helpers. Trace, byte by byte, how an input is
-     consumed: control fields, widths, byte order, length prefixes, framing,
-     delimiters. The input may be a structured record, not a plain file.
-  2. State the precondition that gates the uncovered code, in the program's own
+  1. State the precondition that gates the uncovered code, in the program's own
      terms (a flag/field the harness reads, a required construct, an encoding,
      a size boundary, a chunk split).
-  3. Build the WHOLE record the harness expects, then the payload that reaches
-     the code. Keep the exact framing seen in the corpus examples.
+  2. Build the input that satisfies it.
+
+{schema_hint}
 
 Rules:
-- Each input is at most {max_size} bytes.
-- Inputs MUST be well-formed for the harness (every field present and correctly
-  encoded); a mis-framed input never parses far enough.
+- Each input is at most {max_size} bytes. Stay well under it: a small input
+  that reaches the code is worth more than a large one, and the fuzzer grows
+  it from there.
 - Vary the construct you use across inputs, not just bytes.
+- Answer directly. Do not deliberate at length; a straightforward input that
+  satisfies the precondition is what is wanted.
 
-Respond ONLY with JSON:
+Respond ONLY with JSON, and keep every reasoning string under 15 words:
 {{
   "precondition": "the condition you believe gates this code",
   "inputs": [
-    {{"reasoning": "why this input reaches the target", "data_base64": "base64 bytes"}}
+    {{"reasoning": "why this reaches the target", {example_fields}}}
   ]
 }}
-Give exactly {count} inputs.
+Give exactly {count} input(s).
 """
 
 
-def _decode(data_b64: str) -> bytes | None:
+EXAMPLE_FIELDS = {
+    "raw": '"text": "the input"',
+    "header_strings": '"header": [0, 0, 0], "strings": ["name", "the document"]',
+}
+
+
+def _decode(data_b64: str, max_size: int | None = None) -> bytes | None:
+    """Decode a model-supplied base64 string into input bytes.
+
+    Deliberately tolerant. A response that was cut off mid-string still
+    carries usable bytes, and models pad, wrap and whitespace base64
+    inconsistently — rejecting all of that outright turned recoverable
+    responses into "the generator produced nothing".
+    """
+    if not isinstance(data_b64, str):
+        return None
+    # Models wrap base64 across lines and sometimes fence it.
+    cleaned = "".join(data_b64.split())
+    if not cleaned:
+        return None
+
+    raw = _b64_decode_tolerant(cleaned)
+    if not raw:
+        return None
+
+    limit = max_size or CONFIG.max_input_size
+    if len(raw) > limit:
+        # Truncating a too-long input keeps a usable prefix rather than
+        # discarding the model's work entirely.
+        raw = raw[:limit]
+    return raw or None
+
+
+def _b64_decode_tolerant(cleaned: str) -> bytes:
+    """Decode base64, recovering from truncation and bad padding."""
+    # Strict first: the common case, and it validates the alphabet.
     try:
-        raw = base64.b64decode(data_b64, validate=True)
+        return base64.b64decode(cleaned, validate=True)
     except (binascii.Error, ValueError):
-        return None
-    if not raw or len(raw) > CONFIG.max_input_size:
-        return None
-    return raw
+        pass
+
+    # Drop characters outside the base64 alphabet, then retry at the longest
+    # length that can decode (a truncated string is rarely a multiple of 4).
+    filtered = re.sub(r"[^A-Za-z0-9+/=]", "", cleaned).rstrip("=")
+    for end in range(len(filtered) - len(filtered) % 4, 0, -4):
+        try:
+            return base64.b64decode(filtered[:end] + "=" * (-end % 4),
+                                    validate=False)
+        except (binascii.Error, ValueError):
+            continue
+    return b""
 
 
 def _render_seeds(seeds: list[Seed]) -> str:
@@ -208,97 +253,242 @@ def _harness_source() -> str:
     return text or ""
 
 
+
+
+def _format_context() -> str:
+    """What the input format is, preferring the durable research notes.
+
+    The pre-campaign research step already read the harness and wrote down the
+    byte layout. Re-sending the harness source on every generation call costs
+    thousands of prompt tokens to re-derive a fact we have written down — and
+    was large enough that providers dropped the request. Fall back to the
+    harness source only when no notes exist.
+    """
+    try:
+        from .research import load_research
+
+        notes = load_research() or {}
+    except Exception:  # noqa: BLE001 - notes are an optimisation, never required
+        notes = {}
+
+    parts: list[str] = []
+    if notes.get("program"):
+        parts.append(f"PROGRAM: {notes['program']}")
+    if notes.get("input_format"):
+        parts.append("INPUT FORMAT (authoritative — every input must match it):\n"
+                     f"{notes['input_format']}")
+
+    if parts:
+        return "\n".join(parts)
+
+    harness = _harness_source()
+    if harness:
+        return ("FUZZ HARNESS + INCLUDED HELPERS (this defines the input "
+                f"format — read every byte it consumes):\n{harness}")
+    return ""
+
+
+def _feature_hint(target: dict) -> str:
+    """The researched recipe for this target's functions, if we have one.
+
+    Matches the dark features found during research against the functions this
+    target wants to reach, so the generator gets the precondition and recipe
+    somebody already worked out instead of re-deriving them.
+    """
+    try:
+        from .research import load_research
+
+        features = (load_research() or {}).get("dark_features") or []
+    except Exception:  # noqa: BLE001
+        return ""
+
+    wanted = {str(n).split(":")[-1] for n in target.get("unreached_functions", [])}
+    if not wanted:
+        return ""
+
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        names = {str(f).split(":")[-1] for f in (feature.get("functions") or [])}
+        if not names & wanted:
+            continue
+        return (f"RESEARCHED RECIPE for '{feature.get('feature', '?')}' "
+                f"[{feature.get('confidence', '?')} confidence]\n"
+                f"  gate:   {feature.get('precondition', '?')}\n"
+                f"  recipe: {feature.get('recipe', '?')}")
+    return ""
+
+
+def _generation_max_tokens(count: int, candidate_bytes: int) -> int:
+    """Response-token ceiling that can hold the answer AND the thinking.
+
+    On a reasoning endpoint, hidden reasoning tokens are spent from this same
+    allowance, and they dominate: a measured Kimi call on a generation prompt
+    burned ~16.4k reasoning tokens before emitting its first output character.
+    With max_tokens=4096 the model therefore returned finish_reason="length"
+    and an EMPTY body — which looks exactly like a provider fault and was the
+    reason generation produced nothing at all.
+
+    So the budget is reasoning headroom (FUZZ_LLM_REASONING_TOKENS) plus room
+    for the payload itself.
+    """
+    payload_chars = count * candidate_bytes * 2   # hex is the costliest form
+    needed = CONFIG.llm_reasoning_tokens + payload_chars // 2 + 1024
+    return max(CONFIG.llm_max_tokens, needed)
+
+
+def _target_prompt(target: dict, snap: CoverageSnapshot, count: int,
+                   candidate_bytes: int) -> str:
+    """The user message for one generation request."""
+    entry_points = ", ".join(target.get("entry_points", [])) or "(none identified)"
+    unreached = ", ".join(target.get("unreached_functions", [])) or "(none)"
+    source = (target.get("source") or "")[:CONFIG.target_source_bytes]
+    example = _render_seeds(snap.top_seeds(1))
+
+    blocks = [_format_context()]
+    hint = _feature_hint(target)
+    if hint:
+        blocks.append(hint)
+    blocks.append(
+        f"TARGET SUBSYSTEM: {target.get('file', '?')} "
+        f"({target.get('pct', 0)}% line coverage, "
+        f"{target.get('dark_lines', 0)} dark lines)\n"
+        f"UNCOVERED ENTRY POINTS: {entry_points}\n"
+        f"UNREACHED FUNCTIONS: {unreached}")
+    blocks.append(f"SOURCE OF THE UNCOVERED CODE:\n{source}")
+    if example:
+        blocks.append("A CORPUS INPUT WITH CORRECT FRAMING (match its shape, "
+                      f"go beyond its content):\n{example}")
+    blocks.append(f"Construct {count} input(s) of at most {candidate_bytes} "
+                  f"bytes each that reach the uncovered code. Reply JSON only.")
+    return "\n\n".join(b for b in blocks if b)
+
+
 def generate_for_target(llm: LLM, target: dict, snap: CoverageSnapshot,
                         count: int | None = None) -> tuple[str, list[Candidate]]:
     """Generate inputs aimed at ONE dark subsystem/feature.
 
-    `target` comes from featurizer.dark_feature_targets(): it carries the
-    uncovered functions, their source excerpt, and the coverage %. Returns
-    (precondition, candidates).
+    `target` comes from analysis.subsystems.dark_feature_targets(): it carries
+    the uncovered functions, their source excerpt and the coverage %.
+
+    Candidates are produced a FEW PER CALL rather than all at once. A single
+    request for a whole batch of base64 blobs cannot fit in the response token
+    budget, so it comes back truncated or (on reasoning endpoints) empty —
+    which is what made this function return nothing at all. Looping small
+    requests keeps every response comfortably inside the budget and means a
+    failure costs one chunk instead of the entire target.
+
+    Returns (precondition, candidates). Never raises: when the provider is
+    unusable it falls back to deterministic candidates so the hunt still has
+    something to test.
     """
     count = count or CONFIG.gen_batch_size
-    ep = ", ".join(target.get("entry_points", [])) or "(none identified)"
-    unreached = ", ".join(target.get("unreached_functions", [])) or "(none)"
-    harness = _harness_source()
-    seeds_block = _render_seeds(snap.top_seeds(min(4, CONFIG.seed_preview_count)))
-
-    base = f"""\
-TARGET SUBSYSTEM: {target.get('file', '?')}  ({target.get('pct', 0)}% line coverage, \
-{target.get('dark_lines', 0)} dark lines)
-UNCOVERED ENTRY POINTS: {ep}
-UNREACHED FUNCTIONS: {unreached}
-
-SOURCE OF THE UNCOVERED CODE (read this carefully):
-{target.get('source', '(no source excerpt available)')}
-"""
-    tail = f"""\
-INPUTS THE CORPUS ALREADY CONTAINS (your input must go BEYOND these shapes):
-{seeds_block}
-
-Construct {count} inputs that reach the uncovered code above.
-"""
-    harness_block = ""
-    if harness:
-        harness_block = (f"FUZZ HARNESS + INCLUDED HELPERS (this defines the "
-                         f"input format — read every byte it consumes):\n"
-                         f"{harness}\n")
-
-    # Prompt variants, escalating DOWN to a minimal prompt. Providers (esp.
-    # reasoning endpoints) spiral and return an EMPTY body on rich prompts —
-    # and the usable prompt size can collapse drastically (e.g. from ~8 KB to
-    # ~1.4 KB) during provider degradation. So try the richest informative
-    # prompt first, then progressively smaller ones (smaller system too), and
-    # take the first variant that yields candidates.
-    full_sys = TARGET_SYSTEM.format(max_size=CONFIG.max_input_size, count=count)
-    small_sys = ('You generate fuzzing inputs. Reply ONLY with JSON '
-                 '{"precondition":str,"inputs":[{"reasoning":str,"data_base64":str}]}.')
-    short_source = (target.get("source", "") or "")[:CONFIG.target_source_bytes // 2]
-    one_seed = _render_seeds(snap.top_seeds(1))
-    variants: list[tuple[str, str]] = [(full_sys, f"{base}\n{harness_block}\n{tail}")]
-    if harness:
-        variants.append((full_sys, f"{base}\n{tail}"))
-    variants.append((
-        small_sys,
-        f"UNREACHED: {unreached}\nSOURCE:\n{short_source}\n\n"
-        f"CORPUS EXAMPLE:\n{one_seed}\n\n"
-        f"Construct {count} inputs that reach this code. Keep the same framing "
-        f"as the corpus example. Reply JSON."))
-    if harness:
-        variants.append((
-            small_sys,
-            f"HARNESS (defines the input format):\n{harness[:800]}\n\n"
-            f"UNREACHED: {unreached}\nConstruct {count} inputs. Reply JSON."))
-
-    last: Exception | None = None
-    import time
-
+    per_call = max(1, min(CONFIG.gen_per_call, count))
+    candidate_bytes = min(CONFIG.gen_candidate_bytes, CONFIG.max_input_size)
     deadline = time.monotonic() + CONFIG.gen_budget_sec
-    for sys, user in variants:
-        if time.monotonic() > deadline:
+
+    system = TARGET_SYSTEM.format(
+        max_size=candidate_bytes, count=per_call,
+        schema_hint=schema_hint(),
+        example_fields=EXAMPLE_FIELDS.get(encoder_name(), EXAMPLE_FIELDS["raw"]))
+    max_tokens = _generation_max_tokens(per_call, candidate_bytes)
+
+    out: list[Candidate] = []
+    seen: set[bytes] = set()
+    precondition = ""
+    failures = 0
+    last_error: Exception | None = None
+
+    while len(out) < count and failures < CONFIG.gen_max_failures:
+        remaining = time.monotonic()
+        if remaining > deadline:
             break
+        want = min(per_call, count - len(out))
+        call_deadline = min(deadline, remaining + CONFIG.gen_call_timeout_sec)
+
         try:
-            # attempts=2: `chat` already fans out across all fallback models,
-            # so the outer variants loop is the real retry. Deeper nesting
-            # multiplies HTTP calls and can stall a whole cycle.
-            data = llm.chat_json(sys, user, attempts=2, deadline=deadline)
+            # attempts=1: the retry budget lives in THIS loop, where a failure
+            # costs one small chunk. Retrying inside the call as well would
+            # multiply wall time against the same unusable provider window.
+            data = llm.chat_json(
+                system,
+                _target_prompt(target, snap, want, candidate_bytes),
+                attempts=1,
+                deadline=call_deadline,
+                max_tokens=max_tokens,
+            )
         except Exception as e:  # noqa: BLE001 - provider errors are opaque
-            last = e
+            last_error = e
+            failures += 1
             continue
+
         if not isinstance(data, dict):
+            failures += 1
             continue
-        out: list[Candidate] = []
-        for item in data.get("inputs", []):
-            raw = _decode(item.get("data_base64", ""))
-            if raw is not None:
-                out.append(Candidate(data=raw, reasoning=item.get("reasoning", "")))
+
+        precondition = precondition or (data.get("precondition") or "")
+        new = _collect_candidates(data, candidate_bytes, seen)
+        if new:
+            out.extend(new)
+            failures = 0          # progress resets the failure budget
+        else:
+            failures += 1
+
+    if not out:
+        _log_failure(target, last_error)
+        out = deterministic_candidates(snap, count)
         if out:
-            return data.get("precondition", "") or "", out
+            precondition = precondition or "(deterministic fallback)"
 
-    if last is not None:
-        import logging
+    return precondition, out[:count]
 
-        logging.getLogger(__name__).warning(
-            "generate_for_target(%s) produced no candidates: %s: %s",
-            target.get("file", "?"), type(last).__name__, str(last)[:200],
-        )
-    return "", []
+
+def _collect_candidates(data: dict, candidate_bytes: int,
+                        seen: set[bytes]) -> list[Candidate]:
+    """Decode one response's inputs, skipping duplicates."""
+    out: list[Candidate] = []
+    for item in data.get("inputs") or []:
+        if not isinstance(item, dict):
+            continue
+        raw = encode_candidate(item, max_size=candidate_bytes)
+        if raw is None or raw in seen:
+            continue
+        seen.add(raw)
+        out.append(Candidate(data=raw, reasoning=str(item.get("reasoning", ""))))
+    return out
+
+
+def deterministic_candidates(snap: CoverageSnapshot,
+                             count: int) -> list[Candidate]:
+    """Candidates built without the LLM, for when the provider is unusable.
+
+    Rewrites the harness's header control field across real seeds. That is the
+    one structural edit we can make correctly from configuration alone, and it
+    is exactly the edit byte mutation almost never makes coherently — so it
+    remains worth trying even when it is the only option left.
+
+    Returns [] when no harness header is configured; the caller then simply
+    has no candidates, which is honest.
+    """
+    from .structured import configured_options, control_sweep, default_control_field
+
+    if CONFIG.harness_header_bytes <= 0:
+        return []
+    values = configured_options()
+    if not values:
+        return []
+
+    offset, width = default_control_field()
+    seeds = snap.top_seeds(CONFIG.harness_sweep_seeds)
+    return control_sweep(seeds, CONFIG.harness_header_bytes, values,
+                         offset=offset, width=width)[:count]
+
+
+def _log_failure(target: dict, error: Exception | None) -> None:
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "generate_for_target(%s) produced no candidates%s",
+        target.get("file", "?"),
+        f": {type(error).__name__}: {str(error)[:200]}" if error else "",
+    )

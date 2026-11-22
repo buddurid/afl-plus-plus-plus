@@ -22,20 +22,59 @@ come from config (see FUZZ_HARNESS_* in agent/.env).
 from __future__ import annotations
 
 
+from ..config import CONFIG
 from ..core import CoverageSnapshot, Seed
 from .types import Candidate
 
 
+def configured_options() -> list[int]:
+    """Parse FUZZ_HARNESS_OPTIONS into ints (comma/space separated).
+
+    Accepts decimal and 0x forms, skipping anything unparsable, so a typo in
+    one value does not take out the whole sweep.
+    """
+    out: list[int] = []
+    for token in CONFIG.harness_options.replace(",", " ").split():
+        try:
+            out.append(int(token, 0))
+        except ValueError:
+            continue
+    return out
+
+
+def default_control_field() -> tuple[int, int]:
+    """Parse FUZZ_HARNESS_CONTROL_FIELD ('offset:width'); default 0:4."""
+    raw = CONFIG.harness_control_field or "0:4"
+    try:
+        offset, width = raw.split(":", 1)
+        return int(offset), int(width)
+    except (ValueError, AttributeError):
+        return 0, 4
+
+
+def header_endian() -> str:
+    """Byte order of the harness header fields ("little" or "big")."""
+    return "big" if CONFIG.harness_header_endian.strip().lower() == "big" else "little"
+
+
 def _apply_control(seed_data: bytes, header_bytes: int, offset: int,
                    width: int, value: int) -> bytes | None:
-    """Return a copy of seed_data with `value` written at header offset."""
+    """Return a copy of seed_data with `value` written at header offset.
+
+    Byte order follows FUZZ_HARNESS_HEADER_ENDIAN. This used to be hardcoded
+    little-endian, which silently wrote a byte-reversed value on any
+    big-endian harness — the sweep then exercised an option set nobody chose.
+    """
     if len(seed_data) < header_bytes or header_bytes <= 0:
         return None
     if offset < 0 or offset + width > header_bytes:
         return None
+    try:
+        packed = (value & ((1 << (8 * width)) - 1)).to_bytes(width, header_endian())
+    except (OverflowError, ValueError):
+        return None
     b = bytearray(seed_data)
-    for i in range(width):
-        b[offset + i] = (value >> (8 * i)) & 0xFF
+    b[offset:offset + width] = packed
     return bytes(b)
 
 
@@ -75,8 +114,6 @@ def header_echo_candidates(snapshot: CoverageSnapshot, header_bytes: int,
     propose ones that enable untouched features. The field layout comes from
     config (FUZZ_HARNESS_HEADER_FIELDS); nothing is hardcoded to a target.
     """
-    from ..config import CONFIG
-
     fields_spec = CONFIG.harness_header_fields or CONFIG.harness_control_field or "0:4"
     layout: list[tuple[int, int]] = []
     for part in fields_spec.replace(",", " ").split():
@@ -95,7 +132,7 @@ def header_echo_candidates(snapshot: CoverageSnapshot, header_bytes: int,
         fields = []
         for off, width in layout:
             if off + width <= header_bytes:
-                val = int.from_bytes(s.data[off:off + width], "little")
+                val = int.from_bytes(s.data[off:off + width], header_endian())
                 fields.append(f"[{off}:{off+width}]={val} (0x{val:x})")
         lines.append(f"- {s.name}: " + ", ".join(fields))
     return "\n".join(lines) if lines else "(no structured header configured)"

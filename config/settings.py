@@ -93,6 +93,15 @@ class Config:
     # Full header field layout for describing the header to the LLM,
     # e.g. "0:4,4:4,8:4" (offset:width, comma-separated). Optional.
     harness_header_fields: str = env("FUZZ_HARNESS_HEADER_FIELDS", "")
+    # Byte order of those header fields, "little" or "big". Getting this wrong
+    # is silent and total: the target reads a completely different value than
+    # the one you meant to set, so every control sweep tests nonsense.
+    # Check how the harness decodes the field before trusting the default.
+    harness_header_endian: str = env("FUZZ_HARNESS_HEADER_ENDIAN", "little")
+    # How the agent turns a model's description of an input into bytes.
+    # "raw" takes text/hex/base64 verbatim; other encoders build the framing
+    # the harness expects. See agent/strategy/encoders.py.
+    input_encoder: str = env("FUZZ_INPUT_ENCODER", "raw")
     # Path to the fuzz harness source. Given to the LLM so it can learn the
     # exact input format and scope dark-feature analysis to what this harness
     # can actually reach. The harness's own local #includes are followed too.
@@ -119,6 +128,13 @@ class Config:
     openai_model: str = env("FUZZ_LLM_MODEL", "gpt-4o")
     openai_base_url: str = env("OPENAI_BASE_URL", "https://api.openai.com/v1")
     llm_temperature: float = env_float("FUZZ_LLM_TEMPERATURE", 0.8)
+    # Ceiling on response tokens, and the floor for every call.
+    llm_max_tokens: int = env_int("FUZZ_LLM_MAX_TOKENS", 4096)
+    # Hidden reasoning tokens to budget for on top of the visible answer.
+    # Reasoning models spend these from the SAME max_tokens allowance, so a
+    # ceiling that only covers the answer yields an empty body with
+    # finish_reason="length". Measure your model before lowering this.
+    llm_reasoning_tokens: int = env_int("FUZZ_LLM_REASONING_TOKENS", 24000)
     # Per-request timeout (seconds). Long generation prompts on slow providers
     # can otherwise hang indefinitely.
     llm_timeout: float = env_float("FUZZ_LLM_TIMEOUT", 180)
@@ -132,11 +148,31 @@ class Config:
     # --- Generation ---------------------------------------------------------
     # Candidate seeds requested from the generator per cycle.
     gen_batch_size: int = env_int("FUZZ_GEN_BATCH_SIZE", 20)
+    # Candidates requested per LLM CALL. The batch above is produced by
+    # looping this many at a time.
+    #
+    # This is the knob that decides whether generation works at all. Asking
+    # one call for a whole batch of base64 blobs needs more output tokens than
+    # the response is allowed to contain, so the model is cut off mid-string
+    # (unparseable) or — on a reasoning endpoint — spends its budget planning
+    # and returns an empty body. Small asks succeed; large ones cannot.
+    gen_per_call: int = env_int("FUZZ_GEN_PER_CALL", 2)
+    # Max bytes of a GENERATED candidate. Deliberately far below
+    # max_input_size: the agent's job is to supply a seed that reaches new
+    # code, and AFL grows it from there. Every byte here costs ~1.4 base64
+    # characters of output budget.
+    gen_candidate_bytes: int = env_int("FUZZ_GEN_CANDIDATE_BYTES", 1024)
     # Wall-clock budget (seconds) for ONE generate_for_target call across all
-    # prompt variants and retries. Prevents a slow/degraded provider from
-    # stalling an entire cycle on a single dark target.
+    # of its chunked requests. Prevents a slow/degraded provider from stalling
+    # an entire cycle on a single dark target.
     gen_budget_sec: float = env_float("FUZZ_GEN_BUDGET_SEC", 300)
-    # Max bytes for a generated input (generated inputs must be small).
+    # Wall-clock budget for a SINGLE generation request inside that loop, so
+    # one hung call cannot consume the whole per-target budget.
+    gen_call_timeout_sec: float = env_float("FUZZ_GEN_CALL_TIMEOUT_SEC", 90)
+    # Consecutive failed requests before generation gives up on a target.
+    gen_max_failures: int = env_int("FUZZ_GEN_MAX_FAILURES", 3)
+    # Max bytes for an input the agent will accept at all (from the corpus or
+    # from generation).
     max_input_size: int = env_int("FUZZ_MAX_INPUT_SIZE", 4096)
     # Corpus seed preview in generation prompts: how many seeds and how many
     # bytes of each to show (escaped + base64). Kept small so prompts stay
