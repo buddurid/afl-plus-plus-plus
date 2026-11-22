@@ -17,6 +17,8 @@ template.
 
 from __future__ import annotations
 
+import os
+
 from ..config import CONFIG
 
 
@@ -26,7 +28,14 @@ def build_argv(template: str, input_path: str) -> tuple[list[str], bool]:
     Returns (argv, feed_stdin) where `feed_stdin` is True when the caller must
     pipe the input file to the process's standard input because the template
     names no way to pass the path.
+
+    The path is made absolute first. Runners execute the target with cwd set
+    to FUZZ_TARGET_DIR, so a relative path silently resolves against the wrong
+    directory: the target then fails to open every input and reports the exact
+    same minimal coverage for all of them. Nothing errors, nothing is ever
+    accepted, and the cause is invisible in the numbers.
     """
+    input_path = os.path.abspath(input_path)
     base = template.split()
 
     if "@@" in base:
