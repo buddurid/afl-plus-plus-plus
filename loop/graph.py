@@ -32,11 +32,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
-from .config import CONFIG
-from .coverage import analyze
+from ..config import CONFIG
+from ..core import analyze
 from .memory import Memory
 from .tools import TOOL_IMPLS
-from .agent_loop import AGENT_SYSTEM, build_brief
+from .brief import AGENT_SYSTEM, build_brief
+from .context import set_cycle_context
 
 # --------------------------------------------------------------------------- #
 # Cycle log: step-by-step timing, enabled via FUZZ_CYCLE_LOG env var
@@ -139,7 +140,7 @@ class _LLMShim:
         # multi-model client; injected fakes must keep calling invoke().
         if llm is not None and _is_real_chat_model(llm):
             try:
-                from .llm import LLM
+                from ..llm import LLM
                 self._robust = LLM()
             except Exception:
                 self._robust = None
@@ -149,8 +150,8 @@ class _LLMShim:
             return self._robust.chat_json(system, user, **kw)
         bound = self._llm.bind(response_format={"type": "json_object"})
         resp = _llm_retry(bound, [SystemMessage(content=system), _human(user)])
-        from .llm import _extract_json
-        return _extract_json(resp.content)
+        from ..llm import extract_json
+        return extract_json(resp.content)
 
 
 def _is_real_chat_model(llm) -> bool:
@@ -311,7 +312,7 @@ def build_graph(llm: Optional[ChatOpenAI] = None, ctx: Optional[dict] = None,
 
 def _tool_specs():
     """Minimal OpenAI-style schemas (same as TOOL_SCHEMAS from tools.py)."""
-    from .tools import TOOL_SCHEMAS
+    from .schemas import TOOL_SCHEMAS
     return TOOL_SCHEMAS
 
 
@@ -327,8 +328,7 @@ def run_langgraph_cycle(mem: Memory, thread_id: str | None = None,
 
     snapshot = analyze()
     ctx = {"memory": mem, "mode": "langgraph"}
-    from . import orchestrator as _orc_mod
-    _orc_mod._cycle_ctx = ctx
+    set_cycle_context(ctx)
 
     graph = build_graph(llm=_llm_override, ctx=ctx, checkpointer=MemorySaver())
 

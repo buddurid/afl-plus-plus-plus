@@ -21,15 +21,9 @@ come from config (see FUZZ_HARNESS_* in agent/.env).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 
-from .coverage import CoverageSnapshot, Seed
-
-
-@dataclass
-class Candidate:
-    data: bytes
-    reasoning: str
+from ..core import CoverageSnapshot, Seed
+from .types import Candidate
 
 
 def _apply_control(seed_data: bytes, header_bytes: int, offset: int,
@@ -81,7 +75,7 @@ def header_echo_candidates(snapshot: CoverageSnapshot, header_bytes: int,
     propose ones that enable untouched features. The field layout comes from
     config (FUZZ_HARNESS_HEADER_FIELDS); nothing is hardcoded to a target.
     """
-    from .config import CONFIG
+    from ..config import CONFIG
 
     fields_spec = CONFIG.harness_header_fields or CONFIG.harness_control_field or "0:4"
     layout: list[tuple[int, int]] = []

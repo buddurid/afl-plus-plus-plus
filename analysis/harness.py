@@ -15,7 +15,6 @@ Bounded by a total byte budget so prompts stay a reasonable size.
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 

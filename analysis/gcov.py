@@ -25,7 +25,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import CONFIG
+from ..config import CONFIG
 
 
 @dataclass

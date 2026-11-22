@@ -22,23 +22,38 @@ LLM-guided fuzzing orchestrator built on AFL++ (and any OpenAI-compatible LLM en
 
 The agent is **target-agnostic and corpus-source-agnostic**: everything
 specific to a project lives in `agent/.env`. Real-world corpora (from your
-own AFL++ sessions or OSS-Fuzz) are prepared by `tools/ossfuzz_pull.py` in
+own AFL++ sessions or OSS-Fuzz) are prepared by `scripts/ossfuzz_pull.py` in
 the repo root — the agent itself never changes.
 
-## Modules
+## Layout
 
-| File | Role |
+The package is layered: each row only depends on the rows above it.
+
+| Package | Role |
 |---|---|
-| `orchestrator.py` | Entry point. `--once` or `--interval N`. `--agentic` enables the LLM-driven workflow |
-| `agent_loop.py` | **Agentic mode**: ReAct loop — the LLM reasons over tool results and chooses its own next actions via OpenAI tool-calling |
-| `tools.py` | Tool layer: coverage/mapping/generation/validation exposed as LLM-callable tools with JSON schemas |
-| `coverage.py` | Corpus analysis via `afl-showmap` (per-seed edge sets) |
-| `mapper.py` | LLM: maps coverage → functionality, finds near-miss logic; proposes new attack surfaces on plateau |
-| `generator.py` | LLM: neighbor mode (variants of seeds) / surface mode (new input classes) |
-| `validator.py` | Deterministic: replays candidates, keeps only coverage-adding inputs |
-| `memory.py` | Cycle history + plateau detection + failed-hypothesis memory |
-| `config.py` | All settings (env-driven) |
-| `llm.py` | OpenAI chat client, JSON-mode helpers |
+| `config/` | Every tunable, read from the environment (`settings.py`) plus the `.env` loading (`env.py`) |
+| `utils/` | Cross-cutting helpers with no agent knowledge: `docker`, `hashing`, `scratch` |
+| `core/` | **Deterministic ground truth — calls no LLM.** `corpus` (which inputs exist) · `edges` (afl-showmap + cache) · `snapshot` (the per-cycle picture) · `target` (how an input reaches the process) · `validate` (keep only coverage-adding inputs) · `replay` (llvm-cov: did we reach THAT function?) · `minimize` (afl-cmin) |
+| `analysis/` | **Deterministic interpretation — also no LLM.** `digest` (llvm-cov digest) · `gcov` · `subsystems` (which code is dark, and its source) · `harness` (follow the harness's includes to learn the input format) |
+| `llm/` | The hardened provider client: `client` (model fallback + retries), `json_parse` (recover JSON from messy replies), `errors` |
+| `strategy/` | **LLM-backed proposals.** `research` (pre-campaign study → durable notes) · `mapping` (coverage → dark features) · `generation` (dark feature → inputs) · `structured` (deterministic header sweeps) · `types` (`Candidate`, `Hypothesis`, `AttackSurface`) |
+| `loop/` | The cycle: `brief` (system prompt + per-cycle brief) · `tools` + `schemas` (what the model can call) · `react` and `graph` (two interchangeable drivers) · `memory` · `context` |
+| `cli/` | Entry points: `main` (the orchestrator CLI), `status` |
+
+Nothing above `strategy/` is needed to answer a factual question about the
+target, which is what keeps `core/` and `analysis/` testable without a
+provider key.
+
+### Entry points
+
+```bash
+python -m agent.orchestrator --langgraph --once   # one agent cycle
+python -m agent.research --status                 # show the research notes
+python -m agent.minimize --in <queue> --out <dir> # cmin a queue
+```
+
+These three modules are thin shims over `cli.main`, `strategy.research` and
+`core.minimize` respectively.
 
 ## Setup
 
@@ -120,15 +135,15 @@ From the repo root (the tool lives outside `agent/` on purpose):
 
 ```sh
 # official path (needs gcloud auth; see OSS-Fuzz "Accessing Corpora" docs)
-python3 tools/ossfuzz_pull.py --gcloud \
+python3 scripts/ossfuzz_pull.py --gcloud \
   "gs://<project>-corpus.clusterfuzz-external.appspot.com/libFuzzer/<fuzz_target>" \
   --project <project>
 
 # or any public seed-corpus zip
-python3 tools/ossfuzz_pull.py --url https://.../<target>_seed_corpus.zip --project <project>
+python3 scripts/ossfuzz_pull.py --url https://.../<target>_seed_corpus.zip --project <project>
 
 # or from a local dir / zip / AFL++ session
-python3 tools/ossfuzz_pull.py --from ~/afl_out --project mytarget
+python3 scripts/ossfuzz_pull.py --from ~/afl_out --project mytarget
 ```
 
 The tool flattens AFL++ sync layouts, drops `fuzzer_stats`/crash/hang

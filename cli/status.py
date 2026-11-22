@@ -15,8 +15,8 @@ from __future__ import annotations
 import os
 from collections import Counter
 
-from .config import CONFIG
-from .coverage import analyze
+from ..config import CONFIG
+from ..core import analyze
 
 
 def print_status(top_n: int = 15) -> None:
@@ -108,7 +108,7 @@ def print_status(top_n: int = 15) -> None:
 
     # --- memory snapshot ---------------------------------------------------
     try:
-        from .memory import Memory
+        from ..loop.memory import Memory
         mem = Memory()
         cycles = mem.last_cycles(5)
         if cycles:

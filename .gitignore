@@ -23,3 +23,9 @@ venv/
 .idea/
 .DS_Store
 *.swp
+
+# --- research / coverage artifacts ---
+research_notes.json
+*.showmap_cache.json
+*.profraw
+*.profdata

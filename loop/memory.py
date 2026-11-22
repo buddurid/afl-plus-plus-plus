@@ -7,7 +7,7 @@ import os
 import time
 from typing import Any
 
-from .config import CONFIG
+from ..config import CONFIG
 
 
 class Memory:

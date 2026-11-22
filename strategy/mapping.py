@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
-from typing import Optional
 
-from .config import CONFIG
-from .coverage import CoverageSnapshot
-from .featurizer import behavior_brief, build_subsystems
-from .llm import LLM
+from ..config import CONFIG
+from ..core import CoverageSnapshot
+from ..analysis.subsystems import behavior_brief
+from ..llm import LLM
+from .types import AttackSurface
 
 
 MAPPER_SYSTEM = """\
@@ -81,36 +80,6 @@ Respond ONLY with JSON matching the schema:
   ]
 }
 """
-
-
-@dataclass
-class Hypothesis:
-    functions: list[str] = field(default_factory=list)
-    reasoning: str = ""
-    hint: str = ""
-    feature: str = ""
-    precondition: str = ""
-
-    def render(self) -> str:
-        fns = ", ".join(self.functions) if self.functions else "(unspecified)"
-        parts = []
-        if self.feature:
-            parts.append(f"FEATURE: {self.feature}")
-        parts.append(f"functions: {fns}")
-        if self.precondition:
-            parts.append(f"precondition: {self.precondition}")
-        parts.append(f"inputs: {self.hint} ({self.reasoning})")
-        return "\n    ".join(parts)
-
-
-@dataclass
-class AttackSurface:
-    name: str = ""
-    entry_point: str = ""
-    rationale: str = ""
-    input_description: str = ""
-    feature: str = ""
-    precondition: str = ""
 
 
 def _collect_function_names() -> list[str]:

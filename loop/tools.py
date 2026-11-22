@@ -6,22 +6,21 @@ observation string is what the LLM sees in its transcript.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import time
 from typing import Any, Callable
 
-from .config import CONFIG
-from .coverage import analyze
-from .featurizer import _short, dark_feature_targets
-from .generator import (Candidate, generate_for_surface, generate_for_target,
-                        generate_neighbors)
-from .mapper import Hypothesis, map_coverage, propose_surfaces
+from ..analysis.subsystems import dark_feature_targets, short_name
+from ..config import CONFIG
+from ..core import analyze, replay as cover_replay, validate_candidates
+from ..strategy.generation import (generate_for_surface, generate_for_target,
+                                   generate_neighbors)
+from ..strategy.mapping import map_coverage, propose_surfaces
+from ..strategy.structured import control_sweep
+from ..strategy.types import Hypothesis
+from ..utils.scratch import make_scratch_dir
 from .memory import Memory
-from .structured import control_sweep
-from .validator import validate_candidates
-from . import cover_replay
 
 # --------------------------------------------------------------------------- #
 # Tool implementations. Each takes (llm, ctx) plus tool args, returns
@@ -86,7 +85,7 @@ def _tool_map_coverage(llm, ctx: dict, **args) -> Any:
 def _cached_research_mapping(snap) -> dict | None:
     """Build a map_coverage-style dict from the pre-campaign research notes."""
     try:
-        from .research import load_research
+        from ..strategy.research import load_research
         notes = load_research()
     except Exception:  # noqa: BLE001
         return None
@@ -184,7 +183,7 @@ def _tool_hunt(llm, ctx: dict, max_targets: int | None = None,
         return {"error": "no dark feature targets with source available"}
 
     # functions the campaign already reaches (bare names, matching the replay)
-    already_covered = {_short(f.name) for f in oc.functions if f.count > 0}
+    already_covered = {short_name(f.name) for f in oc.functions if f.count > 0}
     can_replay = cover_replay.available()
 
     known = set(snap.all_edges)
@@ -201,7 +200,7 @@ def _tool_hunt(llm, ctx: dict, max_targets: int | None = None,
             break
         file_label = t.get("file", "?")
         # the specific dark functions we are trying to reach in this subsystem
-        wanted = {_short(n) for n in t.get("unreached_functions", [])}
+        wanted = {short_name(n) for n in t.get("unreached_functions", [])}
         target_accepted = 0
         last_precond = ""
         for attempt in range(1, attempts + 1):
@@ -221,9 +220,7 @@ def _tool_hunt(llm, ctx: dict, max_targets: int | None = None,
             # see whether any dark function of this subsystem got executed.
             reached: list[str] = []
             if can_replay:
-                import tempfile
-                tmp = tempfile.mkdtemp(prefix="hunt_", dir="/tmp/opencode"
-                                       if os.path.isdir("/tmp/opencode") else None)
+                tmp = make_scratch_dir("hunt_")
                 paths = []
                 for j, c in enumerate(cands[:CONFIG.hunt_replay_max]):
                     p = os.path.join(tmp, f"c{j:04d}.bin")
@@ -430,158 +427,6 @@ def _tool_finalize_cycle(llm, ctx: dict, summary: str = "", **args) -> Any:
     return {"recorded": True, "accepted": ctx.get("accepted_this_cycle", 0),
             "new_edges": ctx.get("new_edges_this_cycle", 0), "moved_to_accepted": moved}
 
-
-# --------------------------------------------------------------------------- #
-# OpenAI tool schemas
-# --------------------------------------------------------------------------- #
-
-TOOL_SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_corpus_coverage",
-            "description": (
-                "Run every corpus seed through afl-showmap and snapshot current "
-                "edge coverage. Always start the cycle with this."
-            ),
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "map_coverage_to_functionality",
-            "description": (
-                "Analyze which functionality is covered and identify near-miss "
-                "code (close but unreached). Produces hypotheses for neighbor-mode "
-                "generation."
-            ),
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "propose_new_attack_surfaces",
-            "description": (
-                "Propose wholly NEW input classes / attack surfaces, for when "
-                "coverage has plateaued and mutations of existing seeds are futile."
-            ),
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "generate_inputs",
-            "description": (
-                "Generate candidate inputs. strategy='neighbor' mutates existing "
-                "seeds toward near-miss hypotheses (needs map_coverage first). "
-                "strategy='surface' creates inputs for new attack surfaces "
-                "(needs propose_new_attack_surfaces first)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "strategy": {
-                        "type": "string",
-                        "enum": ["neighbor", "surface"],
-                        "description": "Generation strategy to use",
-                    }
-                },
-                "required": ["strategy"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "hunt",
-            "description": (
-                "DIRECTED hunt (preferred): pick unreached in-scope features, "
-                "construct an input that reaches each one, validate against the "
-                "live campaign, and STOP as soon as a feature is unlocked. Loops "
-                "over several dark features automatically. Use this instead of "
-                "guessy generate_inputs when you want to reach specific dark code."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "max_targets": {
-                        "type": "integer",
-                        "description": "how many dark features to try (default "
-                                       "from config)",
-                    },
-                    "attempts_per_target": {
-                        "type": "integer",
-                        "description": "input-construction attempts per feature",
-                    },
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "validate_candidates",
-            "description": (
-                "Replay staged candidates through the target and keep only "
-                "inputs that add new coverage. Call after generate_inputs/"
-                "control_sweep; call again if you generate more."
-            ),
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "control_sweep",
-            "description": (
-                "Deterministically rewrite a harness HEADER control field on "
-                "existing seeds, keeping their body valid. Use this to switch ON "
-                "features gated behind a header field — things byte mutation "
-                "almost never sets coherently. Optionally pass option_values; "
-                "otherwise the configured defaults are swept."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "option_values": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "description": "control-field values to write",
-                    },
-                    "offset": {"type": "integer",
-                               "description": "header offset (default 0)"},
-                    "width": {"type": "integer",
-                              "description": "field width in bytes (default 4)"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "finalize_cycle",
-            "description": (
-                "Record the cycle's results in long-term memory and end the "
-                "cycle. You MUST call this exactly once when done."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "One-paragraph summary of what was tried and found",
-                    }
-                },
-                "required": ["summary"],
-            },
-        },
-    },
-]
 
 TOOL_IMPLS: dict[str, Callable] = {
     "get_corpus_coverage": _tool_get_coverage,

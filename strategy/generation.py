@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
-import os
-from dataclasses import dataclass
 
-from .config import CONFIG
-from .coverage import CoverageSnapshot, Seed
-from .llm import LLM
-from .mapper import AttackSurface, Hypothesis
+from ..config import CONFIG
+from ..core import CoverageSnapshot, Seed
+from ..llm import LLM
+from .types import AttackSurface, Candidate, Hypothesis
 
 
 NEIGHBOR_SYSTEM = """\
@@ -97,12 +95,6 @@ Respond ONLY with JSON:
 }}
 Give exactly {count} inputs.
 """
-
-
-@dataclass
-class Candidate:
-    data: bytes
-    reasoning: str
 
 
 def _decode(data_b64: str) -> bytes | None:
@@ -209,7 +201,7 @@ def _harness_source() -> str:
     helper definitions. Bounded in size (FUZZ_HARNESS_CONTEXT_BYTES) so the
     generation request stays within provider request-time limits.
     """
-    from .harness import load_harness_context
+    from ..analysis.harness import load_harness_context
 
     text = load_harness_context(CONFIG.harness_file,
                                 total_budget=CONFIG.harness_context_bytes)

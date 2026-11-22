@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import CONFIG
+from ..config import CONFIG
 
 # Functions that are rarely reachable from fuzzer input (allocators, teardown,
 # debug/diagnostic helpers). Generic heuristics, not project specific.
@@ -32,7 +32,7 @@ _LOW_SIGNAL = re.compile(
     r"Strdup|Memcpy|MemSet|Deregister|Unregister|_new$|_delete$)", re.I)
 
 
-def _short(name: str) -> str:
+def short_name(name: str) -> str:
     """Strip the redundant 'file.c:' prefix llvm-cov adds to static funcs."""
     return name.split(":", 1)[-1] if ":" in name else name
 
@@ -49,7 +49,7 @@ def _looks_like_entry(name: str) -> bool:
     With configured prefixes, match those. Without them, fall back to a
     language-neutral heuristic: not a low-signal name, and reasonably named.
     """
-    n = _short(name)
+    n = short_name(name)
     if _LOW_SIGNAL.search(n):
         return False
     prefixes = _symbol_prefixes()
@@ -82,8 +82,8 @@ class Subsystem:
         return max(0, self.lines_total - self.lines_covered)
 
     def render(self, max_dark: int = 6) -> str:
-        ep = ", ".join(_short(e) for e in self.entry_points[:4]) if self.entry_points else "(none identified)"
-        df = ", ".join(_short(f.name) for f in self.dark_functions[:max_dark]) or "(none)"
+        ep = ", ".join(short_name(e) for e in self.entry_points[:4]) if self.entry_points else "(none identified)"
+        df = ", ".join(short_name(f.name) for f in self.dark_functions[:max_dark]) or "(none)"
         return (f"{self.file}: {self.lines_covered}/{self.lines_total} lines "
                 f"({self.pct}%), {self.functions_covered}/{self.functions_total} functions; "
                 f"entry points: {ep}; unreached: {df}")
@@ -298,3 +298,7 @@ def dark_feature_targets(oc, source_dir: str, limit: int = 5,
         if len(out) >= limit:
             break
     return out
+
+
+# Historic alias: this helper was private before the package split.
+_short = short_name
