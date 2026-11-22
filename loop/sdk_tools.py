@@ -108,8 +108,22 @@ HUNT_SCHEMA = {
         "functions": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Specific unreached functions being targeted. "
-                           "Reachability is reported per function.",
+            "description": "NEVER-EXECUTED functions being targeted. A "
+                           "function the corpus already runs is rejected: "
+                           "reaching it would prove nothing.",
+        },
+        "target_lines": {
+            "type": "object",
+            "description": "Specific uncovered LINES to reach inside a "
+                           "function that already executes. This is how you "
+                           "target a big partially-covered routine.",
+            "properties": {
+                "file": {"type": "string",
+                         "description": "File as the digest names it, "
+                                        "e.g. libxml2/parser.c"},
+                "lines": {"type": "array", "items": {"type": "integer"},
+                          "description": "Currently-uncovered line numbers."},
+            },
         },
         "specs": SPEC_SCHEMA["properties"]["specs"],
     },
@@ -147,6 +161,23 @@ def _encode_specs(specs: Any) -> tuple[list[Candidate], list[str]]:
 # --------------------------------------------------------------------------- #
 
 
+def _dark_lines_of_file(oc, path: str) -> set[int]:
+    """Line numbers in `path` that the corpus never executed.
+
+    Built from the per-function uncovered ranges in the digest, plus every
+    line of a function in that file which never ran at all.
+    """
+    dark: set[int] = set()
+    for fn in oc.functions:
+        if fn.file != path:
+            continue
+        if fn.count == 0 and fn.lines_total:
+            dark.update(range(fn.line, fn.line + fn.lines_total))
+        for start, end in (fn.uncovered_ranges or []):
+            dark.update(range(int(start), int(end) + 1))
+    return dark
+
+
 def build_fuzz_server(ctx: dict):
     """An MCP server bound to one cycle's context.
 
@@ -162,13 +193,14 @@ def build_fuzz_server(ctx: dict):
         return _ok(_tool_get_coverage(None, ctx))
 
     @tool("map_coverage_to_functionality",
-          "Dark subsystems: file paths, coverage percentage and unreached "
-          "function names. Returns NO source text — open the files you care "
-          "about with Read/Grep yourself.",
+          "Where the unexecuted code is, at LINE level. Returns never-executed "
+          "functions AND partially-covered functions with the exact line "
+          "ranges inside them that never run. Returns no source text — open "
+          "the lines you care about with Read/Grep yourself.",
           {"type": "object",
            "properties": {"limit": {"type": "integer",
-                                    "description": "How many subsystems "
-                                                   "(default from config)."}}})
+                                    "description": "How many of each kind "
+                                                   "to return (default 20)."}}})
     async def map_coverage_to_functionality(args: dict[str, Any]) -> dict[str, Any]:
         snap = ctx.get("snapshot")
         if snap is None:
@@ -178,21 +210,53 @@ def build_fuzz_server(ctx: dict):
         if oc is None:
             return _ok({"error": "no llvm-cov digest — set FUZZ_OSSFUZZ_REPORT_DIR"})
 
-        limit = args.get("limit") or CONFIG.hunt_max_targets
-        targets = dark_feature_targets(oc, CONFIG.source_dir, limit=int(limit),
-                                       harness_file=CONFIG.harness_file)
-        # Strip the source blob: the agent has Read/Grep and a file path is
-        # four orders of magnitude cheaper than an excerpt it may not need.
-        slim = [{k: v for k, v in t.items() if k != "source"} for t in targets]
-        for t in slim:
-            t["source_path"] = os.path.join(CONFIG.source_dir, t["file"]) \
-                if CONFIG.source_dir else t["file"]
-        ctx["dark_targets"] = {t["file"]: t for t in targets}
+        limit = int(args.get("limit") or 20)
+        by_name = {f.name: f for f in oc.functions}
+        ctx["coverage"] = oc
+
+        def describe(fn) -> dict:
+            out = {
+                "function": fn.name,
+                "file": fn.file,
+                "line": fn.line,
+                "source_path": (os.path.join(CONFIG.source_dir, fn.file)
+                                if CONFIG.source_dir else fn.file),
+                "lines_total": fn.lines_total,
+                "lines_uncovered": fn.lines_uncovered,
+                "pct_covered": fn.pct,
+            }
+            if fn.uncovered_ranges:
+                out["uncovered_lines"] = fn.render_ranges(12)
+            return out
+
+        # Never-executed functions in files this harness actually enters.
+        dark = [by_name[n] for n in oc.dark_reachable_functions if n in by_name]
+        dark.sort(key=lambda f: -f.lines_total)
+
+        # Executed functions that still hold unexecuted lines. For a 600-line
+        # routine the corpus already enters, these ranges ARE the dark code:
+        # "the function ran" is true of almost any input and proves nothing.
+        partial = [by_name[n] for n in oc.partial_functions if n in by_name]
+
         return _ok({
             "harness_file": CONFIG.harness_file,
             "source_dir": CONFIG.source_dir,
             "input_encoding": schema_hint(),
-            "dark_subsystems": slim,
+            "totals": oc.totals,
+            "out_of_scope": {
+                "note": "Files with ZERO covered lines: this fuzz target never "
+                        "calls into them, so no input can reach them. They "
+                        "need their own harness. Do not target these.",
+                "files": [f for f in oc.unreachable_files if f.endswith((".c", ".cc", ".cpp"))][:20],
+            },
+            "never_executed_functions": [describe(f) for f in dark[:limit]],
+            "partially_covered_functions": [describe(f) for f in partial[:limit]],
+            "how_to_target": (
+                "hunt(functions=[...]) proves you reached a NEVER-EXECUTED "
+                "function. hunt(target_lines={file, lines}) proves you reached "
+                "specific uncovered LINES of a function that already runs. "
+                "Targets are checked against the digest: naming code that is "
+                "already covered is rejected, not counted as a win."),
         })
 
     @tool("generate_inputs",
@@ -215,10 +279,11 @@ def build_fuzz_server(ctx: dict):
         })
 
     @tool("hunt",
-          "Build inputs from specs, RUN them, and report which targeted dark "
-          "functions they actually reached, then validate the ones that did. "
-          "This is the primary weapon: it tells you whether your precondition "
-          "was right, not just whether bytes were produced.",
+          "Build inputs from specs, RUN them under llvm-cov, and report "
+          "which targeted DARK functions or UNCOVERED LINES actually "
+          "executed, then validate the ones that did. Targets are checked "
+          "against the digest first: already-covered code is rejected, so a "
+          "pass here means you really did reach something new.",
           HUNT_SCHEMA)
     async def hunt(args: dict[str, Any]) -> dict[str, Any]:
         snap = ctx.get("snapshot")
@@ -231,18 +296,59 @@ def build_fuzz_server(ctx: dict):
             return _ok({"error": "no usable specs", "problems": problems,
                         "hint": schema_hint()})
 
+        oc = ctx.get("coverage") or getattr(snap, "ossfuzz_coverage", None)
         target_file = str(args.get("target_file") or "")
-        wanted = {short_name(n) for n in (args.get("functions") or [])}
-        if not wanted and target_file:
-            known = ctx.get("dark_targets", {}).get(target_file, {})
-            wanted = {short_name(n) for n in known.get("unreached_functions", [])}
+
+        # --- validate the targets BEFORE spending a replay ------------------
+        # Without this the agent grades its own homework: it names a function
+        # the corpus already executes, the replay trivially confirms it ran,
+        # and hunt reports "UNLOCKED" for code that was never dark. That is
+        # exactly what happened on the first OSS-Fuzz run -- a confident
+        # "confirmed xmlParseExternalSubset" against +0 new functions.
+        requested = [short_name(n) for n in (args.get("functions") or [])]
+        wanted: set[str] = set()
+        rejected: list[str] = []
+        for name in requested:
+            if oc is None or oc.is_dark(name):
+                wanted.add(name)
+            else:
+                rejected.append(name)
+
+        target_lines = args.get("target_lines") or {}
+        want_file = str(target_lines.get("file") or "")
+        want_lines: set[int] = set()
+        line_rejected: list[int] = []
+        if want_file and oc is not None:
+            dark_lines = _dark_lines_of_file(oc, want_file)
+            for raw in (target_lines.get("lines") or []):
+                try:
+                    line = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if line in dark_lines:
+                    want_lines.add(line)
+                else:
+                    line_rejected.append(line)
+
+        if not wanted and not want_lines:
+            return _ok({
+                "error": "no valid target",
+                "rejected_functions": rejected,
+                "rejected_lines": line_rejected[:20],
+                "why": ("Every target you named is ALREADY COVERED by the "
+                        "corpus, so reaching it would prove nothing. Call "
+                        "map_coverage_to_functionality and pick a function "
+                        "from never_executed_functions, or uncovered line "
+                        "numbers from partially_covered_functions."),
+            })
 
         ctx["generated_total"] = ctx.get("generated_total", 0) + len(candidates)
 
         # --- did it actually reach the code? -------------------------------
         reached: list[str] = []
+        reached_lines: list[int] = []
         replay_error = ""
-        if cover_replay.available() and wanted:
+        if cover_replay.available():
             tmp = make_scratch_dir("hunt_")
             try:
                 paths = []
@@ -251,30 +357,33 @@ def build_fuzz_server(ctx: dict):
                     with open(p, "wb") as fh:
                         fh.write(c.data)
                     paths.append(p)
-                covered = cover_replay.run_coverage(paths)
-                reached = sorted(wanted & covered)
+                covered_fns, covered_lines = cover_replay.run_coverage_detail(paths)
+                reached = sorted(wanted & covered_fns)
+                if want_lines:
+                    reached_lines = sorted(want_lines & covered_lines.get(want_file, set()))
             except cover_replay.CoverageReplayError as e:
                 replay_error = str(e)[:200]
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
 
-        # Only spend edge-validation budget when the function gate was passed
-        # (or when we have no way to check it).
-        gate_open = bool(reached) or not wanted or not cover_replay.available()
+        gate_open = bool(reached or reached_lines) or not cover_replay.available()
         result: dict[str, Any] = {
             "built": len(candidates),
             "problems": problems,
             "targeted_functions": sorted(wanted),
             "reached_functions": reached,
+            "targeted_lines": sorted(want_lines),
+            "reached_lines": reached_lines,
+            "rejected_as_already_covered": rejected + [str(x) for x in line_rejected[:10]],
             "replay_error": replay_error,
         }
 
         if not gate_open:
             result["accepted"] = 0
             result["verdict"] = ("precondition WRONG — none of the targeted "
-                                 "functions executed. Re-read the gating "
-                                 "condition in the source and try a different "
-                                 "precondition.")
+                                 "dark functions or lines executed. Re-read "
+                                 "the gating condition in the source and try a "
+                                 "different precondition.")
             _remember_failure(ctx, target_file, candidates)
             return _ok(result)
 
@@ -288,8 +397,10 @@ def build_fuzz_server(ctx: dict):
 
         if accepted:
             _persist_accepted(accepted)
-            result["verdict"] = (f"UNLOCKED — reached {', '.join(reached) or 'new edges'} "
-                                 f"and beat the live campaign")
+            proof = ", ".join(reached) or (f"{want_file} lines "
+                                           f"{reached_lines}" if reached_lines
+                                           else "new edges")
+            result["verdict"] = f"UNLOCKED — reached {proof} and added coverage"
         else:
             result["verdict"] = ("reached the code but added no edge the live "
                                  "campaign lacks — try a variant that drives "

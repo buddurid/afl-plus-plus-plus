@@ -229,6 +229,74 @@ def test_options_lock_down_tools() -> None:
         _reload_config()
 
 
+def test_innermost_region_rule() -> None:
+    """A covered function with a nested uncovered region must report it.
+
+    Every function has an outermost region spanning its whole body with the
+    function's entry count. Folding regions by max (or by any outer-region
+    reading) therefore marks every line of an executed function as covered
+    and reports a flat 100% for all of them -- which is exactly what the
+    first version of this did, hiding all the line-level dark code.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "ossfuzz_coverage",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))), "scripts", "ossfuzz_coverage.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # region = [lineStart, colStart, lineEnd, colEnd, count, fileID,
+    #           expandedFileID, kind]; kind 0 == code.
+    fn = {"regions": [
+        [100, 1, 120, 1, 55, 0, 0, 0],   # whole body, executed 55 times
+        [105, 5, 108, 5, 0, 0, 0, 0],    # nested branch, never taken
+        [115, 5, 115, 9, 0, 0, 0, 0],    # one dark line
+    ]}
+    total, covered, uncovered = mod.function_line_coverage(fn)
+    assert total == 21, total
+    assert uncovered == [[105, 108], [115, 115]], uncovered
+    assert covered == 21 - 5, covered
+    print(f"  innermost-region rule OK: {covered}/{total} covered, dark={uncovered}")
+
+    # Gap/skipped/expansion regions must not contribute lines.
+    fn2 = {"regions": [[10, 1, 12, 1, 3, 0, 0, 0],
+                       [11, 1, 11, 9, 0, 0, 0, 3],     # gap
+                       [11, 1, 11, 9, 0, 0, 7, 0]]}    # expansion
+    total2, covered2, uncovered2 = mod.function_line_coverage(fn2)
+    assert total2 == 3 and covered2 == 3 and uncovered2 == [], (total2, covered2, uncovered2)
+    print("  gap/expansion regions ignored OK")
+
+
+def test_dark_set_check() -> None:
+    """hunt must refuse targets the corpus already covers."""
+    from agent.analysis.digest import OssfuzzCoverage, OssfuzzFunction
+    from agent.loop.sdk_tools import _dark_lines_of_file
+
+    oc = OssfuzzCoverage(
+        functions=[
+            OssfuzzFunction(name="parser.c:alreadyRun", count=99, file="p.c",
+                            line=10, lines_total=20, lines_covered=15,
+                            lines_uncovered=5, uncovered_ranges=[[12, 16]]),
+            OssfuzzFunction(name="parser.c:neverRun", count=0, file="p.c",
+                            line=50, lines_total=8),
+        ],
+        zero_cov_functions=["parser.c:neverRun"],
+    )
+    # A function that ran is not a legitimate hunt target...
+    assert not oc.is_dark("alreadyRun"), "covered function accepted as dark"
+    # ...one that never ran is, by short name or qualified name.
+    assert oc.is_dark("neverRun")
+    assert oc.is_dark("parser.c:neverRun")
+
+    dark = _dark_lines_of_file(oc, "p.c")
+    # uncovered ranges of the executed function + all lines of the dark one
+    assert {12, 13, 14, 15, 16} <= dark, sorted(dark)[:10]
+    assert 50 in dark and 57 in dark, sorted(dark)[:20]
+    assert 11 not in dark, "a covered line must not count as a target"
+    print(f"  dark-set check OK: {len(dark)} dark lines in p.c, covered lines excluded")
+
+
 def main() -> int:
     print("provider resolution:")
     test_provider_env()
@@ -240,6 +308,10 @@ def main() -> int:
     test_server_shape()
     print("agent options:")
     test_options_lock_down_tools()
+    print("line-level coverage:")
+    test_innermost_region_rule()
+    print("dark-set check:")
+    test_dark_set_check()
     print("\nSDK TEST PASSED")
     return 0
 

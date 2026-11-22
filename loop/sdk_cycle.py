@@ -55,20 +55,38 @@ MISSION: reach DARK CODE — features of the target that the running campaign
 never triggers. You are not maximising edge count. You are unlocking whole
 behaviours that mutation cannot reach on its own.
 
+WHAT COUNTS AS DARK CODE — read this carefully, it decides whether your
+work is worth anything:
+  * A NEVER-EXECUTED function is dark.
+  * Specific UNCOVERED LINES inside a function that already runs are dark.
+    Most of the remaining opportunity is here: a 600-line parser routine at
+    89% coverage still has ~60 lines no input has ever reached.
+  * A function the corpus already executes is NOT a target. Reaching it
+    proves nothing and `hunt` will reject it.
+  * A file with ZERO coverage is NOT a target either — this harness never
+    calls into that subsystem, and no input you write can change that. It
+    needs a different fuzz target.
+
 HOW TO WORK:
-1. Get coverage, then list the dark subsystems.
-2. READ THE SOURCE YOURSELF. You have Read, Grep and Glob over the target's
+1. Get coverage, then call map_coverage_to_functionality. It gives you
+   never-executed functions AND, for partially-covered ones, the exact line
+   ranges that never run.
+2. PICK WHERE THE MASS IS. Prefer the target with the most unexecuted lines
+   you can plausibly reach. Do not grind on a file that is already well
+   covered because it is familiar.
+3. READ THE SOURCE YOURSELF. You have Read, Grep and Glob over the target's
    source tree. Open the harness to learn exactly how it decodes its input,
-   and open the dark functions to find the precise condition that gates them.
-   Never guess the input format — grep for the decoder and read it.
-3. Form a PRECONDITION: the exact thing an input must contain or set for the
+   and read the EXACT uncovered lines you are aiming at to see what guards
+   them. Never guess the input format — grep for the decoder and read it.
+4. Form a PRECONDITION: the exact thing an input must contain or set for the
    gated code to run (a header flag, a required construct, an encoding, a
    size boundary).
-4. Call `hunt` with specs that satisfy it. `hunt` runs them and tells you
-   WHICH TARGETED FUNCTIONS ACTUALLY EXECUTED. That is your feedback signal:
-   if none did, your precondition was wrong — go back to the source and find
+5. Call `hunt` with specs that satisfy it, naming either dark `functions` or
+   `target_lines`. It runs them under llvm-cov and tells you WHICH TARGETED
+   FUNCTIONS OR LINES ACTUALLY EXECUTED. That is your feedback signal: if
+   none did, your precondition was wrong — go back to the source and find
    out why, rather than retrying a variant of the same idea.
-5. Call `finalize_cycle` ONLY when you are explicitly asked to wrap up. The
+6. Call `finalize_cycle` ONLY when you are explicitly asked to wrap up. The
    cycle runs in stages; finishing one stage is not the end of the cycle.
 
 ABOUT INPUTS: you never write encoded bytes. You describe an input in the

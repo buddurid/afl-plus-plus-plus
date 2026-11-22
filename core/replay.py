@@ -60,8 +60,13 @@ def run_coverage(input_paths: list[str]) -> set[str]:
     All inputs execute in ONE process, so the profraw holds their union.
     Raises CoverageReplayError on failure.
     """
+    return _run_coverage(input_paths, detail=False)
+
+
+def _run_coverage(input_paths: list[str], detail: bool = False):
+    """Shared replay. With `detail`, also return per-file covered lines."""
     if not input_paths:
-        return set()
+        return (set(), {}) if detail else set()
     _binary_path()
 
     cov_dir = Path(CONFIG.coverage_dir).resolve()
@@ -72,7 +77,7 @@ def run_coverage(input_paths: list[str]) -> set[str]:
     try:
         staged = _stage_inputs(input_paths, work)
         if not staged:
-            return set()
+            return (set(), {}) if detail else set()
         (work / "run.profraw").unlink(missing_ok=True)
 
         volumes = {str(cov_dir): "/out", str(work): "/work"}
@@ -101,6 +106,8 @@ def run_coverage(input_paths: list[str]) -> set[str]:
                 "coverage export failed: "
                 + (proc.stderr or proc.stdout or "")[-300:])
 
+        if detail:
+            return _covered_functions(export_path), covered_lines(export_path)
         return _covered_functions(export_path)
     except subprocess.TimeoutExpired as e:
         raise CoverageReplayError(
@@ -145,6 +152,58 @@ def _covered_functions(export_path: Path) -> set[str]:
             # strip the "file.c:" prefix llvm-cov adds to static functions
             covered.add(name.split(":", 1)[-1] if ":" in name else name)
     return covered
+
+
+def covered_lines(export_path: Path) -> dict[str, set[int]]:
+    """file -> set of line numbers executed, from an llvm-cov export.
+
+    Function-level reachability is not enough evidence for a big function the
+    corpus already enters: `xmlParseStartTag2` is 89% covered, so "it ran" is
+    true of almost any XML input and proves nothing. Line-level lets a
+    candidate be judged against the exact lines that were dark.
+
+    Uses llvm-cov's own rule -- the innermost region covering a line decides
+    it. Every function has an outermost region spanning its whole body with
+    the function's entry count, so any max/outer-region reading marks all of
+    an executed function's lines as covered.
+    """
+    data = json.loads(export_path.read_text())
+    out: dict[str, set[int]] = {}
+    for fn in (data.get("data") or [{}])[0].get("functions", []):
+        filenames = fn.get("filenames") or []
+        if not filenames:
+            continue
+        spans = []
+        for region in fn.get("regions") or []:
+            if len(region) < 8:
+                continue
+            line_start, _c0, line_end, _c1, count, file_id, expanded_id, kind = region[:8]
+            if kind != 0 or expanded_id or file_id:
+                continue
+            if line_end < line_start or line_end - line_start > 10000:
+                continue
+            spans.append((line_start, line_end, count))
+        if not spans:
+            continue
+        spans.sort(key=lambda r: r[1] - r[0], reverse=True)
+        counts: dict[int, int] = {}
+        for line_start, line_end, count in spans:
+            for line in range(line_start, line_end + 1):
+                counts[line] = count
+        name = filenames[0]
+        marker = "/src/"
+        rel = name.split(marker, 1)[1] if marker in name else name
+        hit = out.setdefault(rel, set())
+        for line, count in counts.items():
+            if count > 0:
+                hit.add(line)
+    return out
+
+
+def run_coverage_detail(input_paths: list[str]) -> tuple[set[str], dict[str, set[int]]]:
+    """(covered function names, file -> covered lines) for `input_paths`."""
+    result = _run_coverage(input_paths, detail=True)
+    return result if isinstance(result, tuple) else (result, {})
 
 
 def reached_new_functions(input_paths: list[str],
