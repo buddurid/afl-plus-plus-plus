@@ -158,6 +158,12 @@ def main() -> None:
              "graph with checkpointing)",
     )
     ap.add_argument(
+        "--sdk", action="store_true",
+        help="run the cycle on the Claude Agent SDK: the agent reads the "
+             "target's source with Read/Grep instead of being fed excerpts, "
+             "and the cycle deadline is enforced per tool call",
+    )
+    ap.add_argument(
         "--status", action="store_true",
         help="print current campaign coverage (edges, functions, source "
              "files, zero-cov) and exit — no LLM, no AI workflow",
@@ -169,7 +175,10 @@ def main() -> None:
         print_status()
         return
 
-    llm = get_llm()
+    # The SDK path owns its own provider wiring (it drives the Claude Code
+    # CLI), so constructing the legacy OpenAI client there would demand a
+    # second, possibly absent, credential for no reason.
+    llm = None if args.sdk else get_llm()
     mem = Memory()
 
     import signal
@@ -179,7 +188,8 @@ def main() -> None:
         report so the cycle's partial results aren't lost."""
         ctx = current_cycle_context()
         report = {
-            "mode": "langgraph" if (args.langgraph or args.agentic) else "default",
+            "mode": ("sdk" if args.sdk else
+                     "langgraph" if (args.langgraph or args.agentic) else "default"),
             "verdict": "timed out (SIGTERM) before finalize_cycle",
             "accepted": ctx.get("accepted_this_cycle", 0),
             "new_edges": ctx.get("new_edges_this_cycle", 0),
@@ -193,6 +203,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     def _cycle() -> dict:
+        if args.sdk:
+            from ..loop.sdk_cycle import run_sdk_cycle
+            return run_sdk_cycle(mem)
         if args.langgraph:
             from ..loop.graph import run_langgraph_cycle
             return run_langgraph_cycle(mem)

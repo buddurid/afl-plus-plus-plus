@@ -19,6 +19,7 @@ SUITES = [
     "smoke",      # mapper/generator/validator against the real test-instr
     "agentic",    # ReAct loop with a mocked LLM
     "langgraph",  # the LangGraph path
+    "sdk",        # the Claude Agent SDK path (provider, specs, deadline hook)
     "gcov",       # function/line coverage layer
 ]
 

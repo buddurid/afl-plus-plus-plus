@@ -1,5 +1,13 @@
+# --- Agent SDK path (default) -------------------------------------------
+# Drives the Claude Code CLI, which must also be installed (Node). The CLI
+# speaks the Anthropic Messages API; any provider serving that wire format
+# works -- see agent/llm/provider.py.
+claude-agent-sdk>=0.2.187
+
+# --- Legacy in-process loops (--langgraph / --agentic) ------------------
 openai>=1.0.0
 langgraph>=0.2
 langchain-core>=0.3
 langchain-openai>=0.2
+
 python-dotenv>=1.0

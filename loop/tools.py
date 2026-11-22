@@ -30,6 +30,21 @@ from .memory import Memory
 # --------------------------------------------------------------------------- #
 
 
+def already_accepted(name: str) -> bool:
+    """Whether accepted_dir already holds the input staged as `name`.
+
+    Staged files are content-addressed (`cand_<digest>.bin`), so the digest in
+    the name identifies the bytes regardless of which prefix a persister gave
+    it. Two paths write into accepted_dir — `hunt` copies as soon as an input
+    is accepted, and `finalize_cycle` sweeps whatever validate left in staging
+    — so both must check this or the same input is injected under two names.
+    """
+    accepted_dir = CONFIG.accepted_dir
+    if not os.path.isdir(accepted_dir):
+        return False
+    return any(existing.endswith(name) for existing in os.listdir(accepted_dir))
+
+
 def _tool_get_coverage(llm, ctx: dict, **args) -> Any:
     """Run showmap over the whole corpus and snapshot coverage."""
     snap = analyze()
@@ -261,6 +276,9 @@ def _tool_hunt(llm, ctx: dict, max_targets: int | None = None,
                     os.makedirs(CONFIG.accepted_dir, exist_ok=True)
                     import time as _time
                     for path, _edges in accepted:
+                        base = os.path.basename(path)
+                        if already_accepted(base):
+                            continue
                         try:
                             with open(path, "rb") as fh:
                                 data = fh.read()
@@ -268,7 +286,7 @@ def _tool_hunt(llm, ctx: dict, max_targets: int | None = None,
                             continue
                         out = os.path.join(
                             CONFIG.accepted_dir,
-                            f"hunt_{int(_time.time())}_{os.path.basename(path)}")
+                            f"hunt_{int(_time.time())}_{base}")
                         try:
                             with open(out, "wb") as fh:
                                 fh.write(data)
@@ -392,9 +410,17 @@ def _tool_finalize_cycle(llm, ctx: dict, summary: str = "", **args) -> Any:
     if os.path.isdir(staging):
         for f in sorted(os.listdir(staging)):
             src = os.path.join(staging, f)
-            if os.path.isfile(src):
-                shutil.move(src, os.path.join(accepted_dir, f"gen_{int(time.time())}_{f}"))
-                moved += 1
+            if not os.path.isfile(src):
+                continue
+            # `hunt` already copied its accepted inputs here (so a cycle that
+            # is killed before finalize does not lose them), and validate
+            # leaves those same files in staging. Without this check the
+            # identical input lands twice, under a hunt_ and a gen_ prefix.
+            if already_accepted(f):
+                os.remove(src)
+                continue
+            shutil.move(src, os.path.join(accepted_dir, f"gen_{int(time.time())}_{f}"))
+            moved += 1
 
     mem.record_cycle(
         mode=ctx.get("mode", "agentic"),

@@ -145,6 +145,36 @@ class Config:
     # (empty body / 4xx / 5xx). Provider availability is model-specific.
     llm_fallback_models: str = env("FUZZ_LLM_FALLBACK_MODELS", "")
 
+    # --- Agent SDK (the Claude Code harness) --------------------------------
+    # The SDK drives the Claude Code CLI, which speaks the Anthropic Messages
+    # API. Any provider serving that wire format works; see llm/provider.py.
+    #
+    # "native": FUZZ_SDK_BASE_URL is an Anthropic-compatible endpoint (or
+    #           empty for Anthropic itself).
+    # "proxy":  FUZZ_SDK_BASE_URL is a translating gateway (LiteLLM) in front
+    #           of an OpenAI-only provider.
+    sdk_provider_mode: str = env("FUZZ_SDK_PROVIDER_MODE", "native")
+    # Endpoint in Anthropic format. Left empty, provider.py derives one from
+    # OPENAI_BASE_URL (<host>/v1 -> <host>/anthropic), which is how Moonshot,
+    # among others, exposes it.
+    sdk_base_url: str = env("FUZZ_SDK_BASE_URL", "")
+    # Credential for that endpoint. Falls back to OPENAI_API_KEY so one key
+    # serves both execution paths.
+    sdk_api_key: str = env("FUZZ_SDK_API_KEY", "")
+    # Model id. Falls back to FUZZ_LLM_MODEL.
+    sdk_model: str = env("FUZZ_SDK_MODEL", "")
+    # Cheaper model for subagents and the CLI's own housekeeping calls.
+    sdk_small_model: str = env("FUZZ_SDK_SMALL_MODEL", "")
+    # Response ceiling for the harness. 0 leaves the CLI's own default.
+    sdk_max_output_tokens: int = env_int("FUZZ_SDK_MAX_OUTPUT_TOKENS", 0)
+    # Explicit path to the `claude` binary, when it is not on PATH.
+    sdk_cli_path: str = env("FUZZ_SDK_CLI_PATH", "")
+    # Hard ceiling on agent turns in one SDK cycle.
+    sdk_max_turns: int = env_int("FUZZ_SDK_MAX_TURNS", 40)
+    # Whether the agent may read the target's source with Read/Grep/Glob.
+    # Disabling it falls back to source supplied in the prompt.
+    sdk_source_access: bool = env("FUZZ_SDK_SOURCE_ACCESS", "1") not in ("0", "", "false")
+
     # --- Generation ---------------------------------------------------------
     # Candidate seeds requested from the generator per cycle.
     gen_batch_size: int = env_int("FUZZ_GEN_BATCH_SIZE", 20)
