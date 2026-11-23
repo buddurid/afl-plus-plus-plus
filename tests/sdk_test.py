@@ -187,6 +187,7 @@ def test_server_shape() -> None:
         "mcp__fuzz__hunt",
         "mcp__fuzz__control_sweep",
         "mcp__fuzz__validate_candidates",
+        "mcp__fuzz__trace_to_target",
         "mcp__fuzz__finalize_cycle",
     }
     assert set(names) == expected, set(names) ^ expected
@@ -330,6 +331,42 @@ def test_brief_matches_the_sdk_toolset() -> None:
           f"(SDK exposes {len(available)})")
 
 
+def test_callgraph() -> None:
+    """The static call graph: sibling-harness exclusion, paths, frontier."""
+    from agent.analysis import callgraph as cg
+
+    # A project usually ships many fuzz targets, each defining the same entry
+    # symbol. Parsing them all collapses every entry into one node and invents
+    # edges -- the first version reported that libxml2's xml harness calls
+    # XPath, which it does not.
+    graph = cg.build()
+    if graph is None:
+        print("  (no FUZZ_SOURCE_DIR configured — skipped)")
+        return
+    assert graph.entry, graph.entry
+    print(f"  parsed {len(graph.edges)} functions; "
+          f"skipped {len(graph.skipped_files)} sibling harness(es)")
+
+    reach = graph.reachable()
+    assert reach, "nothing reachable from the entry point"
+
+    # A path must start at the entry and be a real chain of call edges.
+    target = next((n for n in sorted(reach) if graph.edges.get(n)), None)
+    path = graph.path_to(target)
+    assert path and path[0] == graph.entry and path[-1] == target, path
+    for caller, callee in zip(path, path[1:]):
+        assert callee in graph.edges[caller], f"{caller} does not call {callee}"
+    print(f"  path to {target}: {len(path)} hops, every edge verified")
+
+    # The frontier is the first covered->uncovered transition on the path.
+    covered = {"a", "b"}
+    edge = cg.frontier_edge(["a", "b", "c", "d"], covered.__contains__)
+    assert edge == ("b", "c"), edge
+    # No frontier when the whole path is covered.
+    assert cg.frontier_edge(["a", "b"], covered.__contains__) is None
+    print("  frontier detection OK: stops at the first covered->dark call")
+
+
 def main() -> int:
     print("provider resolution:")
     test_provider_env()
@@ -347,6 +384,8 @@ def main() -> int:
     test_dark_set_check()
     print("brief/toolset agreement:")
     test_brief_matches_the_sdk_toolset()
+    print("call graph:")
+    test_callgraph()
     print("\nSDK TEST PASSED")
     return 0
 

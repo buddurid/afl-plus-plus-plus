@@ -30,6 +30,7 @@ from typing import Any
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from ..analysis import callgraph as cg
 from ..analysis.subsystems import dark_feature_targets, short_name
 from ..config import CONFIG
 from ..core import analyze, replay as cover_replay, validate_candidates
@@ -161,6 +162,25 @@ def _encode_specs(specs: Any) -> tuple[list[Candidate], list[str]]:
 # --------------------------------------------------------------------------- #
 
 
+def _covered_names(oc) -> set[str]:
+    """Short names of every function the corpus executed."""
+    out: set[str] = set()
+    for fn in oc.functions:
+        if fn.count > 0:
+            out.add(fn.name.rsplit(":", 1)[-1])
+    return out
+
+
+def _graph(ctx: dict):
+    """The static call graph, built once per cycle (~1s) and cached in ctx."""
+    if "callgraph" not in ctx:
+        try:
+            ctx["callgraph"] = cg.build()
+        except Exception:  # noqa: BLE001 - the graph is an aid, never a gate
+            ctx["callgraph"] = None
+    return ctx["callgraph"]
+
+
 def _dark_lines_of_file(oc, path: str) -> set[int]:
     """Line numbers in `path` that the corpus never executed.
 
@@ -214,6 +234,13 @@ def build_fuzz_server(ctx: dict):
         by_name = {f.name: f for f in oc.functions}
         ctx["coverage"] = oc
 
+        # Static reachability from the harness entry. Grouping by file called
+        # 1267 libxml2 functions "dark but reachable"; following the call graph
+        # from the entry point gives ~100. The rest sit in subsystems this
+        # harness never calls, so offering them wastes the whole cycle.
+        graph = _graph(ctx)
+        depths = graph.depths() if graph else {}
+
         def describe(fn) -> dict:
             out = {
                 "function": fn.name,
@@ -227,11 +254,24 @@ def build_fuzz_server(ctx: dict):
             }
             if fn.uncovered_ranges:
                 out["uncovered_lines"] = fn.render_ranges(12)
+            short = fn.name.rsplit(":", 1)[-1]
+            if depths:
+                depth = depths.get(short)
+                out["reachable_from_harness"] = depth is not None
+                if depth is not None:
+                    out["call_depth"] = depth
             return out
 
         # Never-executed functions in files this harness actually enters.
         dark = [by_name[n] for n in oc.dark_reachable_functions if n in by_name]
-        dark.sort(key=lambda f: -f.lines_total)
+        if depths:
+            # Only functions with a real call path, nearest to the entry first:
+            # a shallow target has fewer conditions between the input and it.
+            dark = [f for f in dark if f.name.rsplit(":", 1)[-1] in depths]
+            dark.sort(key=lambda f: (depths.get(f.name.rsplit(":", 1)[-1], 99),
+                                     -f.lines_total))
+        else:
+            dark.sort(key=lambda f: -f.lines_total)
 
         # Executed functions that still hold unexecuted lines. For a 600-line
         # routine the corpus already enters, these ranges ARE the dark code:
@@ -251,8 +291,16 @@ def build_fuzz_server(ctx: dict):
             },
             "never_executed_functions": [describe(f) for f in dark[:limit]],
             "partially_covered_functions": [describe(f) for f in partial[:limit]],
+            "call_graph": ({
+                "entry": graph.entry,
+                "functions_reachable_from_entry": len(depths) if depths else 0,
+                "limits": cg.KNOWN_LIMITS,
+            } if graph else {"error": "unavailable (set FUZZ_SOURCE_DIR)"}),
             "how_to_target": (
-                "hunt(functions=[...]) proves you reached a NEVER-EXECUTED "
+                "1. trace_to_target(function) gives the call path from the "
+                "harness entry and names the FRONTIER — the one call where "
+                "coverage stops. Read that caller to find the gate. "
+                "2. hunt(functions=[...]) proves you reached a NEVER-EXECUTED "
                 "function. hunt(target_lines={file, lines}) proves you reached "
                 "specific uncovered LINES of a function that already runs. "
                 "Targets are checked against the digest: naming code that is "
@@ -440,6 +488,99 @@ def build_fuzz_server(ctx: dict):
             _persist_staged()
         return _ok(result)
 
+    @tool("trace_to_target",
+          "Show the CALL PATH from the harness entry point to a function, "
+          "with each hop's coverage, and identify the frontier: the exact "
+          "call where coverage stops. Use this before writing specs — the "
+          "frontier names the one function whose source holds the gate you "
+          "need to satisfy.",
+          {"type": "object",
+           "properties": {"function": {
+               "type": "string",
+               "description": "Function to trace to, e.g. xmlParseExternalSubset"}},
+           "required": ["function"]})
+    async def trace_to_target(args: dict[str, Any]) -> dict[str, Any]:
+        name = short_name(str(args.get("function") or ""))
+        if not name:
+            return _ok({"error": "no function given"})
+
+        graph = _graph(ctx)
+        if graph is None:
+            return _ok({"error": "no call graph — set FUZZ_SOURCE_DIR"})
+
+        snap = ctx.get("snapshot")
+        if snap is None:
+            snap = analyze()
+            ctx["snapshot"] = snap
+        oc = ctx.get("coverage") or getattr(snap, "ossfuzz_coverage", None)
+        if oc is None:
+            return _ok({"error": "no llvm-cov digest — set FUZZ_OSSFUZZ_REPORT_DIR"})
+        ctx["coverage"] = oc
+
+        covered = ctx.setdefault("_covered_names", _covered_names(oc))
+        is_covered = covered.__contains__
+
+        path = graph.path_to(name)
+        if not path:
+            return _ok({
+                "function": name,
+                "reachable": False,
+                "callers": graph.callers_of(name),
+                "note": ("No direct-call path from the harness entry. Either "
+                         "this function belongs to a subsystem this harness "
+                         "never calls — in which case no input can reach it "
+                         "and you should pick another target — or it is "
+                         "reached through a function pointer, which this "
+                         "graph cannot follow."),
+                "limits": cg.KNOWN_LIMITS,
+            })
+
+        frontier = cg.frontier_edge(path, is_covered)
+        target_fn = oc.by_name(name) or next(
+            (f for f in oc.functions if f.name.rsplit(":", 1)[-1] == name), None)
+
+        result: dict[str, Any] = {
+            "function": name,
+            "reachable": True,
+            "call_depth": len(path) - 1,
+            "path": cg.describe_path(path, graph, is_covered),
+            "callers": graph.callers_of(name)[:10],
+            "limits": cg.KNOWN_LIMITS,
+        }
+        if target_fn is not None:
+            result["target"] = {
+                "file": target_fn.file,
+                "line": target_fn.line,
+                "executed": target_fn.count > 0,
+                "pct_covered": target_fn.pct,
+                "lines_uncovered": target_fn.lines_uncovered,
+                "uncovered_lines": target_fn.render_ranges(12),
+                "source_path": (os.path.join(CONFIG.source_dir, target_fn.file)
+                                if CONFIG.source_dir else target_fn.file),
+            }
+        if frontier:
+            caller, callee = frontier
+            file_, line = graph.where.get(caller, ("?", 0))
+            result["frontier"] = {
+                "caller": caller,
+                "callee": callee,
+                "caller_file": file_,
+                "caller_line": line,
+                "caller_source_path": (os.path.join(CONFIG.source_dir, file_)
+                                       if CONFIG.source_dir else file_),
+                "what_to_do": (f"{caller} RUNS but {callee} never does. Read "
+                               f"{caller} and find the condition guarding its "
+                               f"call to {callee} — that condition is your "
+                               f"precondition."),
+            }
+        else:
+            result["frontier"] = None
+            result["note"] = ("Every hop on this path already executes; the "
+                              "target is reached but only partly covered. "
+                              "Target its uncovered LINES with "
+                              "hunt(target_lines=...) instead.")
+        return _ok(result)
+
     @tool("finalize_cycle",
           "Record results and end the cycle. REQUIRED as the last call.",
           {"type": "object",
@@ -463,12 +604,13 @@ def build_fuzz_server(ctx: dict):
                                         summary=str(args.get("summary", ""))))
 
     tools = [get_corpus_coverage, map_coverage_to_functionality, generate_inputs,
-             hunt, control_sweep, validate_candidates_tool, finalize_cycle]
+             hunt, control_sweep, validate_candidates_tool, trace_to_target,
+             finalize_cycle]
     server = create_sdk_mcp_server(name=SERVER_NAME, version="1.0.0", tools=tools)
     names = [f"mcp__{SERVER_NAME}__{n}" for n in
              ("get_corpus_coverage", "map_coverage_to_functionality",
               "generate_inputs", "hunt", "control_sweep",
-              "validate_candidates", "finalize_cycle")]
+              "validate_candidates", "trace_to_target", "finalize_cycle")]
     return server, names
 
 

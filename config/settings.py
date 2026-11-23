@@ -169,6 +169,8 @@ class Config:
     sdk_max_output_tokens: int = env_int("FUZZ_SDK_MAX_OUTPUT_TOKENS", 0)
     # Explicit path to the `claude` binary, when it is not on PATH.
     sdk_cli_path: str = env("FUZZ_SDK_CLI_PATH", "")
+    # Entry symbol of the fuzz harness, the root of the static call graph.
+    harness_entry: str = env("FUZZ_HARNESS_ENTRY", "LLVMFuzzerTestOneInput")
     # Hard ceiling on agent turns in one SDK cycle.
     sdk_max_turns: int = env_int("FUZZ_SDK_MAX_TURNS", 40)
     # Whether the agent may read the target's source with Read/Grep/Glob.

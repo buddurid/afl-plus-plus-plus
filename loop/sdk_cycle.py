@@ -73,20 +73,27 @@ HOW TO WORK:
    ranges that never run.
 2. PICK WHERE THE MASS IS. Prefer the target with the most unexecuted lines
    you can plausibly reach. Do not grind on a file that is already well
-   covered because it is familiar.
-3. READ THE SOURCE YOURSELF. You have Read, Grep and Glob over the target's
+   covered because it is familiar. Targets carry `reachable_from_harness` and
+   `call_depth` — a target with no call path is not reachable by ANY input to
+   this harness, and a shallow one has fewer conditions standing in the way.
+3. TRACE THE FLOW. Call trace_to_target(function) on your chosen target. It
+   returns the call path from the harness entry and, crucially, the FRONTIER:
+   the exact call where coverage stops — a function that RUNS calling one
+   that never does. The gate you need is inside that caller. Read it there
+   instead of searching the subsystem.
+4. READ THE SOURCE YOURSELF. You have Read, Grep and Glob over the target's
    source tree. Open the harness to learn exactly how it decodes its input,
    and read the EXACT uncovered lines you are aiming at to see what guards
    them. Never guess the input format — grep for the decoder and read it.
-4. Form a PRECONDITION: the exact thing an input must contain or set for the
+5. Form a PRECONDITION: the exact thing an input must contain or set for the
    gated code to run (a header flag, a required construct, an encoding, a
    size boundary).
-5. Call `hunt` with specs that satisfy it, naming either dark `functions` or
+6. Call `hunt` with specs that satisfy it, naming either dark `functions` or
    `target_lines`. It runs them under llvm-cov and tells you WHICH TARGETED
    FUNCTIONS OR LINES ACTUALLY EXECUTED. That is your feedback signal: if
    none did, your precondition was wrong — go back to the source and find
    out why, rather than retrying a variant of the same idea.
-6. Call `finalize_cycle` ONLY when you are explicitly asked to wrap up. The
+7. Call `finalize_cycle` ONLY when you are explicitly asked to wrap up. The
    cycle runs in stages; finishing one stage is not the end of the cycle.
 
 IF THE BRIEF SAYS PLATEAUED: variants of what the corpus already holds are
