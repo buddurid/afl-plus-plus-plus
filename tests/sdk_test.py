@@ -297,6 +297,39 @@ def test_dark_set_check() -> None:
     print(f"  dark-set check OK: {len(dark)} dark lines in p.c, covered lines excluded")
 
 
+def test_brief_matches_the_sdk_toolset() -> None:
+    """The shared brief must not promise tools or budgets SDK mode lacks.
+
+    It used to tell a plateaued agent to call `propose_new_attack_surfaces`,
+    which does not exist in SDK mode, and to quote FUZZ_AGENT_MAX_STEPS as
+    the action budget -- several times smaller than FUZZ_SDK_MAX_TURNS, which
+    is what actually bounds an SDK cycle.
+    """
+    import types
+
+    from agent.loop.brief import build_brief
+    from agent.loop.sdk_tools import build_fuzz_server
+    from agent.loop.memory import Memory
+
+    _server, tool_names = build_fuzz_server({"memory": Memory()})
+    available = {n.rsplit("__", 1)[-1] for n in tool_names}
+
+    snapshot = types.SimpleNamespace(seeds=[], num_edges=0)
+    mem = Memory()
+
+    text = build_brief(mem, snapshot, max_steps=40)
+    assert "at most 40 actions" in text, text[-300:]
+
+    # Any tool the brief names must be one SDK mode actually exposes.
+    for name in ("propose_new_attack_surfaces", "generate_neighbors",
+                 "map_coverage_to_functionality", "hunt", "control_sweep"):
+        if name in text:
+            assert name in available, (
+                f"brief names {name!r}, which SDK mode does not provide")
+    print(f"  brief OK: budget honoured, no unavailable tool named "
+          f"(SDK exposes {len(available)})")
+
+
 def main() -> int:
     print("provider resolution:")
     test_provider_env()
@@ -312,6 +345,8 @@ def main() -> int:
     test_innermost_region_rule()
     print("dark-set check:")
     test_dark_set_check()
+    print("brief/toolset agreement:")
+    test_brief_matches_the_sdk_toolset()
     print("\nSDK TEST PASSED")
     return 0
 

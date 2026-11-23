@@ -89,6 +89,11 @@ HOW TO WORK:
 6. Call `finalize_cycle` ONLY when you are explicitly asked to wrap up. The
    cycle runs in stages; finishing one stage is not the end of the cycle.
 
+IF THE BRIEF SAYS PLATEAUED: variants of what the corpus already holds are
+not working. Switch to a never-executed function in a subsystem you have not
+attacked, or use `control_sweep` — a feature gated behind a header flag is
+one byte-mutation away from impossible and one sweep away from trivial.
+
 ABOUT INPUTS: you never write encoded bytes. You describe an input in the
 encoder's terms (header values, strings, text) and the framing is applied for
 you. If a spec is rejected, read the error — it names what was missing.
@@ -267,7 +272,9 @@ async def _run(mem: Memory, deadline: float) -> dict:
                 # Past failed hypotheses, plateau state and the research notes
                 # ride in here, so the cycle starts knowing what already
                 # didn't work rather than rediscovering it.
-                prompt = build_brief(mem, snapshot) + "\n\n" + prompt
+                prompt = (build_brief(mem, snapshot,
+                                      max_steps=CONFIG.sdk_max_turns)
+                          + "\n\n" + prompt)
             _cycle_log(f"stage {label}")
             await client.query(prompt)
             text = await _drain(client, ctx, _cycle_log)

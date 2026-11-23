@@ -77,8 +77,21 @@ repeating failed strategies.
 """
 
 
-def build_brief(mem: Memory, snapshot) -> str:
-    """Initial user message: everything the agent needs to plan its cycle."""
+def build_brief(mem: Memory, snapshot, max_steps: int | None = None) -> str:
+    """Initial user message: everything the agent needs to plan its cycle.
+
+    `max_steps` is the action budget of the execution path that is calling,
+    because the paths do not share one. The LangGraph and ReAct loops are
+    bounded by FUZZ_AGENT_MAX_STEPS; the Agent SDK path is bounded by
+    FUZZ_SDK_MAX_TURNS, which is far larger. Defaulting to the former and
+    quoting it to the SDK agent understated its budget several-fold.
+
+    The brief is shared by every path, so it must not name tools: the three
+    paths expose different toolsets, and the plateau advice used to tell the
+    agent to call `propose_new_attack_surfaces`, which does not exist in SDK
+    mode. Strategy is described instead, and each path's own system prompt
+    maps it onto the tools that path actually has.
+    """
     plateau = mem.is_plateaued()
     recent = mem.summary()
     failed = getattr(mem, "_data", {}).get("failed_hypotheses", [])
@@ -90,12 +103,13 @@ def build_brief(mem: Memory, snapshot) -> str:
     except Exception:
         notes = ""
     notes_block = f"\n{notes}\n" if notes else ""
+    budget = max_steps if max_steps is not None else CONFIG.agent_max_steps
     return f"""\
 CYCLE BRIEF — {time.strftime('%Y-%m-%d %H:%M:%S')}
 
 CORPUS: {len(snapshot.seeds)} seeds, {snapshot.num_edges} edges currently covered.
 {notes_block}
-PLATEAU STATUS: {"PLATEAUED — recent cycles produced almost no new edges; mutations of existing seeds are futile. Strongly consider propose_new_attack_surfaces." if plateau else "not plateaued — near-miss exploration is viable."}
+PLATEAU STATUS: {"PLATEAUED — recent cycles produced almost no new edges. Variants of what the corpus already contains are not working; go after a WHOLLY NEW input class or a feature gated behind a condition no current seed satisfies." if plateau else "not plateaued — exploring near misses around current coverage is still viable."}
 
 RECENT CYCLES:
 {recent}
@@ -104,5 +118,5 @@ PREVIOUSLY FAILED HYPOTHESES (do not repeat these verbatim):
 {failed_txt}
 
 Begin your cycle. Ground yourself with tools, iterate, and call
-finalize_cycle when done. You have at most {CONFIG.agent_max_steps} actions.
+finalize_cycle when done. You have at most {budget} actions.
 """
