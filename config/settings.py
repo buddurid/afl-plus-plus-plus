@@ -244,6 +244,19 @@ class Config:
     # coverage replay AND ~1 LLM call, so this bounds the tool's runtime.
     hunt_budget_sec: float = env_float("FUZZ_HUNT_BUDGET_SEC", 420)
 
+    # --- Target selection ---------------------------------------------------
+    # The coverage digest is fixed for a whole campaign, so a strictly ranked
+    # candidate list hands every cycle the same #1 target and the agent
+    # re-attacks what the last cycle already unlocked. Candidates are instead
+    # drawn from the top of the ranking by weighted sampling, which keeps good
+    # targets likely without making any one of them certain.
+    # 0 disables the sampling and restores a strict ranking.
+    target_sample: int = env_int("FUZZ_TARGET_SAMPLE", 1)
+    # Pool to sample from, as a multiple of the number of targets returned.
+    target_pool_factor: int = env_int("FUZZ_TARGET_POOL_FACTOR", 3)
+    # Fixed RNG seed for reproducible selection. 0 = fresh each cycle.
+    target_seed: int = env_int("FUZZ_TARGET_SEED", 0)
+
     # --- Cycle control ------------------------------------------------------
     # Max tool actions the agent may take per cycle.
     agent_max_steps: int = env_int("FUZZ_AGENT_MAX_STEPS", 15)

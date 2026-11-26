@@ -71,16 +71,21 @@ HOW TO WORK:
 1. Get coverage, then call map_coverage_to_functionality. It gives you
    never-executed functions AND, for partially-covered ones, the exact line
    ranges that never run.
-2. PICK WHERE THE MASS IS. Prefer the target with the most unexecuted lines
-   you can plausibly reach. Do not grind on a file that is already well
-   covered because it is familiar. Targets carry `reachable_from_harness` and
-   `call_depth` — a target with no call path is not reachable by ANY input to
-   this harness, and a shallow one has fewer conditions standing in the way.
-3. TRACE THE FLOW. Call trace_to_target(function) on your chosen target. It
-   returns the call path from the harness entry and, crucially, the FRONTIER:
-   the exact call where coverage stops — a function that RUNS calling one
-   that never does. The gate you need is inside that caller. Read it there
-   instead of searching the subsystem.
+2. CHOOSE A TARGET ON THE MERITS. What you get back is a SAMPLE from the top
+   of the ranking, not the ranking itself — the order means nothing, and the
+   first entry is not the recommended one. Weigh how much dark code a target
+   holds against whether you can actually see, in the source, what gates it.
+   `reachable_from_harness` false means NO input to this harness can reach it.
+   `call_depth` is how many calls deep it sits. `prior_attempts` means an
+   earlier cycle attacked it and failed — worth retrying only with a genuinely
+   different precondition. Code an earlier cycle already unlocked has been
+   removed from the list, so everything you see is still dark.
+3. TRACE THE FLOW IF YOU NEED IT. trace_to_target(function) returns the call
+   path from the harness entry and the FRONTIER: the exact call where coverage
+   stops — a function that RUNS calling one that never does. The gate is
+   inside that caller. Use this when you cannot tell from the source how the
+   target is reached. Skip it when the source already makes that obvious;
+   following a pre-computed path is not a substitute for understanding one.
 4. READ THE SOURCE YOURSELF. You have Read, Grep and Glob over the target's
    source tree. Open the harness to learn exactly how it decodes its input,
    and read the EXACT uncovered lines you are aiming at to see what guards

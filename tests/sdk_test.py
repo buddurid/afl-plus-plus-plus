@@ -367,6 +367,93 @@ def test_callgraph() -> None:
     print("  frontier detection OK: stops at the first covered->dark call")
 
 
+def test_target_ledger() -> None:
+    """A proven target is withheld; a failed one is only down-weighted.
+
+    Nothing used to record a SUCCESS, so the fixed coverage digest offered the
+    same winner every cycle and three independent cycles in a row attacked the
+    same XHTML serializer. This is the regression test for that.
+    """
+    import random
+    import tempfile
+
+    from agent.loop.memory import Memory
+    from agent.loop.sdk_tools import _rank_and_sample
+
+    class F:
+        def __init__(self, name, mass):
+            self.name = name
+            self.mass = mass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mem = Memory(os.path.join(tmp, "mem.json"))
+        items = [F(f"fn{i}", 100 - i) for i in range(10)]
+        score = lambda f: float(f.mass)  # noqa: E731
+
+        mem.record_target_attempts(["fn0"], unlocked=True, detail="proved")
+        mem.record_target_attempts(["fn1"])  # attacked and missed
+
+        assert mem.unlocked_targets() == {"fn0"}
+        assert mem.attempt_counts()["fn1"] == 1
+
+        rng = random.Random(7)
+        chosen, pool, dropped = _rank_and_sample(items, score, 9, mem, rng)
+        names = {f.name for f in chosen}
+        assert "fn0" not in names, "an unlocked target was offered again"
+        assert dropped == 1
+        assert pool == 9, pool
+        assert "fn1" in names, "a failed target must stay available, not vanish"
+    print("  ledger OK: unlocked target withheld, failed target retained")
+
+
+def test_selection_is_not_deterministic() -> None:
+    """Repeated selections must not always return the same target first.
+
+    The point of sampling: with a strictly ranked list every cycle gets the
+    same #1 and the campaign converges on one feature.
+    """
+    import random
+
+    from agent.loop.sdk_tools import _rank_and_sample
+
+    class F:
+        def __init__(self, name, mass):
+            self.name = name
+            self.mass = mass
+
+    items = [F(f"fn{i}", 100 - i) for i in range(30)]
+    score = lambda f: float(f.mass)  # noqa: E731
+    firsts = set()
+    for seed in range(20):
+        chosen, _pool, _dropped = _rank_and_sample(
+            items, score, 5, None, random.Random(seed))
+        assert len(chosen) == 5
+        firsts.add(chosen[0].name)
+    assert len(firsts) > 1, "selection collapsed to a single deterministic target"
+
+    # ...and the sampling can be switched off for a reproducible run.
+    saved = os.environ.get("FUZZ_TARGET_SAMPLE")
+    os.environ["FUZZ_TARGET_SAMPLE"] = "0"
+    try:
+        cfg = _reload_config()
+        import agent.loop.sdk_tools as st
+        real, st.CONFIG = st.CONFIG, cfg
+        try:
+            a, _, _ = _rank_and_sample(items, score, 5, None, random.Random(1))
+            b, _, _ = _rank_and_sample(items, score, 5, None, random.Random(2))
+            assert [f.name for f in a] == [f.name for f in b] == [
+                f"fn{i}" for i in range(5)]
+        finally:
+            st.CONFIG = real
+    finally:
+        if saved is None:
+            os.environ.pop("FUZZ_TARGET_SAMPLE", None)
+        else:
+            os.environ["FUZZ_TARGET_SAMPLE"] = saved
+        _reload_config()
+    print("  selection OK: varies by default, strictly ranked when disabled")
+
+
 def main() -> int:
     print("provider resolution:")
     test_provider_env()
@@ -386,6 +473,10 @@ def main() -> int:
     test_brief_matches_the_sdk_toolset()
     print("call graph:")
     test_callgraph()
+    print("target ledger:")
+    test_target_ledger()
+    print("target selection:")
+    test_selection_is_not_deterministic()
     print("\nSDK TEST PASSED")
     return 0
 

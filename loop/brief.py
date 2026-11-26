@@ -96,6 +96,12 @@ def build_brief(mem: Memory, snapshot, max_steps: int | None = None) -> str:
     recent = mem.summary()
     failed = getattr(mem, "_data", {}).get("failed_hypotheses", [])
     failed_txt = "\n".join(f"- {h}" for h in failed[-10:]) if failed else "(none)"
+    # What WORKED. Without this the agent only ever inherits its own failures,
+    # and re-derives the same winning target cycle after cycle.
+    try:
+        unlocked_txt = mem.unlocked_summary()
+    except Exception:  # noqa: BLE001 - an older memory file has no ledger
+        unlocked_txt = "(none yet)"
     # Durable pre-campaign research notes (codebase + harness understanding).
     try:
         from ..strategy.research import research_brief
@@ -116,6 +122,10 @@ RECENT CYCLES:
 
 PREVIOUSLY FAILED HYPOTHESES (do not repeat these verbatim):
 {failed_txt}
+
+ALREADY UNLOCKED BY AN EARLIER CYCLE (proved reachable — attacking these
+again proves nothing, and they have been withheld from the target lists):
+{unlocked_txt}
 
 Begin your cycle. Ground yourself with tools, iterate, and call
 finalize_cycle when done. You have at most {budget} actions.

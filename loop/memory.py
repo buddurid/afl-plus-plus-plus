@@ -54,6 +54,74 @@ class Memory:
         )
         self.save()
 
+    # ---- target ledger ---------------------------------------------------
+    #
+    # `record_hypotheses` remembers what FAILED. Nothing remembered what
+    # WORKED, and that asymmetry has a concrete cost: the coverage digest is
+    # a fixed artifact of the baseline corpus, so a function this agent
+    # already proved it can reach is still listed as "never executed" on the
+    # next cycle, still ranks first on body size, and gets attacked again.
+    # Three independent cycles in the last A/B all picked the same XHTML
+    # serializer for exactly this reason.
+    #
+    # The ledger records every target the agent AIMED at, whether or not it
+    # landed. Unlocked ones are removed from the candidate pool; repeatedly
+    # attempted ones are down-weighted but stay available, because a target
+    # that resisted two attempts may still fall to a better precondition.
+
+    def record_target_attempt(self, name: str, unlocked: bool = False,
+                              detail: str = "") -> None:
+        if not name:
+            return
+        targets = self._data.setdefault("targets", {})
+        rec = targets.setdefault(name, {"attempts": 0, "unlocked": False,
+                                        "detail": ""})
+        rec["attempts"] = int(rec.get("attempts", 0)) + 1
+        rec["last_ts"] = time.time()
+        if unlocked:
+            rec["unlocked"] = True
+            if detail:
+                rec["detail"] = detail[:200]
+        self.save()
+
+    def record_target_attempts(self, names, unlocked: bool = False,
+                               detail: str = "") -> None:
+        """Same, for a batch — one save() instead of one per name."""
+        names = [n for n in (names or []) if n]
+        if not names:
+            return
+        targets = self._data.setdefault("targets", {})
+        now = time.time()
+        for name in names:
+            rec = targets.setdefault(name, {"attempts": 0, "unlocked": False,
+                                            "detail": ""})
+            rec["attempts"] = int(rec.get("attempts", 0)) + 1
+            rec["last_ts"] = now
+            if unlocked:
+                rec["unlocked"] = True
+                if detail:
+                    rec["detail"] = detail[:200]
+        self.save()
+
+    def unlocked_targets(self) -> set[str]:
+        """Targets already proven reachable — do not offer them again."""
+        return {n for n, r in self._data.get("targets", {}).items()
+                if r.get("unlocked")}
+
+    def attempt_counts(self) -> dict[str, int]:
+        """Target -> how many times it has been attacked, won or lost."""
+        return {n: int(r.get("attempts", 0))
+                for n, r in self._data.get("targets", {}).items()}
+
+    def unlocked_summary(self, n: int = 12) -> str:
+        items = [(name, rec) for name, rec in self._data.get("targets", {}).items()
+                 if rec.get("unlocked")]
+        if not items:
+            return "(none yet)"
+        items.sort(key=lambda kv: -kv[1].get("last_ts", 0))
+        return "\n".join(f"- {name}" + (f" — {rec['detail']}" if rec.get("detail") else "")
+                          for name, rec in items[:n])
+
     def record_hypotheses(self, hypotheses: list[str]) -> None:
         self._data.setdefault("failed_hypotheses", [])
         # dedup

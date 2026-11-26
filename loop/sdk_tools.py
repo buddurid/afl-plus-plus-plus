@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import time
 from typing import Any
@@ -198,6 +199,114 @@ def _dark_lines_of_file(oc, path: str) -> set[int]:
     return dark
 
 
+def _rng(ctx: dict) -> random.Random:
+    """One RNG per cycle. Seeded fresh unless FUZZ_TARGET_SEED pins it."""
+    if "_rng" not in ctx:
+        seed = CONFIG.target_seed or None
+        ctx["_rng"] = random.Random(seed)
+    return ctx["_rng"]
+
+
+def _rank_and_sample(items, score_of, limit: int, mem, rng,
+                     attempt_penalty: float = 2.0) -> tuple[list, int, int]:
+    """Choose `limit` targets from a scored pool. -> (chosen, pool, dropped).
+
+    A strict ranking is deterministic, and the digest it ranks does not change
+    during a campaign: every cycle is then handed the same #1 target and
+    re-attacks code an earlier cycle already unlocked. Weighted sampling from
+    the top of the ranking keeps a strong target likely without making it
+    certain, so successive cycles spread out over the dark surface.
+
+    Targets the ledger records as UNLOCKED are dropped outright; targets that
+    were attacked and resisted are down-weighted, not removed — a failed
+    precondition says the attempt was wrong, not that the target is.
+    """
+    attempts = mem.attempt_counts() if mem is not None else {}
+    unlocked = mem.unlocked_targets() if mem is not None else set()
+
+    scored: list[tuple[float, Any]] = []
+    dropped = 0
+    for item in items:
+        name = short_name(item.name)
+        if name in unlocked:
+            dropped += 1
+            continue
+        score = float(score_of(item))
+        if score <= 0:
+            continue
+        score /= 1.0 + attempt_penalty * attempts.get(name, 0)
+        scored.append((score, item))
+    scored.sort(key=lambda t: -t[0])
+
+    if not CONFIG.target_sample or len(scored) <= limit:
+        return [it for _s, it in scored[:limit]], len(scored), dropped
+
+    pool_size = max(limit, limit * max(1, CONFIG.target_pool_factor))
+    weights = [s for s, _it in scored[:pool_size]]
+    entries = [it for _s, it in scored[:pool_size]]
+    chosen: list[Any] = []
+    while entries and len(chosen) < limit:
+        total = sum(weights)
+        if total <= 0:
+            break
+        r = rng.random() * total
+        acc, idx = 0.0, len(weights) - 1
+        for i, w in enumerate(weights):
+            acc += w
+            if acc >= r:
+                idx = i
+                break
+        chosen.append(entries.pop(idx))
+        weights.pop(idx)
+    return chosen, len(scored), dropped
+
+
+def _functions_owning(oc, path: str, lines: set[int]) -> set[str]:
+    """Short names of the functions in `path` that contain any of `lines`."""
+    out: set[str] = set()
+    if oc is None or not path:
+        return out
+    for fn in oc.functions:
+        if fn.file != path or not fn.lines_total:
+            continue
+        lo, hi = fn.line, fn.line + fn.lines_total
+        if any(lo <= n < hi for n in lines):
+            out.add(short_name(fn.name))
+    return out
+
+
+def _record_targets(ctx: dict, wanted: set[str], reached: list[str],
+                    want_file: str, want_lines: set[int],
+                    reached_lines: list[int]) -> None:
+    """Write the cycle's aim and its outcome into the target ledger.
+
+    Both halves matter. Recording the hit stops the next cycle being offered
+    code we already proved we can reach; recording the miss lets a target that
+    has resisted several attempts fall down the ranking without vanishing.
+    """
+    mem = ctx.get("memory")
+    if mem is None:
+        return
+    try:
+        hit = set(reached)
+        if hit:
+            mem.record_target_attempts(sorted(hit), unlocked=True,
+                                       detail="reached by a hunt input")
+        missed = sorted(wanted - hit)
+        if missed:
+            mem.record_target_attempts(missed)
+        if want_lines:
+            if reached_lines:
+                mem.record_target_attempts(
+                    [f"{want_file}#{n}" for n in reached_lines],
+                    unlocked=True, detail="line reached by a hunt input")
+            owners = _functions_owning(ctx.get("coverage"), want_file, want_lines)
+            if owners:
+                mem.record_target_attempts(sorted(owners))
+    except Exception:  # noqa: BLE001 - memory is a nicety, never a gate
+        pass
+
+
 def build_fuzz_server(ctx: dict):
     """An MCP server bound to one cycle's context.
 
@@ -241,6 +350,10 @@ def build_fuzz_server(ctx: dict):
         graph = _graph(ctx)
         depths = graph.depths() if graph else {}
 
+        mem = ctx.get("memory")
+        rng = _rng(ctx)
+        attempts = mem.attempt_counts() if mem is not None else {}
+
         def describe(fn) -> dict:
             out = {
                 "function": fn.name,
@@ -254,29 +367,54 @@ def build_fuzz_server(ctx: dict):
             }
             if fn.uncovered_ranges:
                 out["uncovered_lines"] = fn.render_ranges(12)
-            short = fn.name.rsplit(":", 1)[-1]
+            short = short_name(fn.name)
             if depths:
                 depth = depths.get(short)
                 out["reachable_from_harness"] = depth is not None
                 if depth is not None:
                     out["call_depth"] = depth
+            tried = attempts.get(short)
+            if tried:
+                out["prior_attempts"] = tried
             return out
+
+        def _depth_of(fn):
+            return depths.get(short_name(fn.name)) if depths else None
+
+        def _mass_score(mass: float, fn) -> float:
+            """Unexecuted lines, discounted slightly for call depth.
+
+            Depth used to be the primary sort key, which made the ordering a
+            function of the (fixed) call graph alone and handed every cycle
+            the same winner. It is a tiebreaker now: a shallow target really
+            does have fewer conditions in the way, but not so much fewer that
+            it should outrank a target with ten times the dark code.
+            """
+            depth = _depth_of(fn)
+            return mass / (1.0 + 0.15 * depth) if depth is not None else mass
 
         # Never-executed functions in files this harness actually enters.
         dark = [by_name[n] for n in oc.dark_reachable_functions if n in by_name]
         if depths:
-            # Only functions with a real call path, nearest to the entry first:
-            # a shallow target has fewer conditions between the input and it.
-            dark = [f for f in dark if f.name.rsplit(":", 1)[-1] in depths]
-            dark.sort(key=lambda f: (depths.get(f.name.rsplit(":", 1)[-1], 99),
-                                     -f.lines_total))
-        else:
-            dark.sort(key=lambda f: -f.lines_total)
+            # No call path from the entry means no input to THIS harness can
+            # reach it. That is a FILTER and stays; what is gone is using
+            # depth to order what survives it.
+            dark = [f for f in dark if short_name(f.name) in depths]
 
         # Executed functions that still hold unexecuted lines. For a 600-line
         # routine the corpus already enters, these ranges ARE the dark code:
         # "the function ran" is true of almost any input and proves nothing.
         partial = [by_name[n] for n in oc.partial_functions if n in by_name]
+
+        dark_sel, dark_pool, dark_done = _rank_and_sample(
+            dark, lambda f: _mass_score(float(f.lines_total or 1), f),
+            limit, mem, rng)
+        # A partially-covered function keeps its remaining dark lines after an
+        # attempt, so it is penalised more gently than a function that was
+        # either unlocked or not.
+        partial_sel, partial_pool, partial_done = _rank_and_sample(
+            partial, lambda f: _mass_score(float(f.lines_uncovered or 0), f),
+            limit, mem, rng, attempt_penalty=1.0)
 
         return _ok({
             "harness_file": CONFIG.harness_file,
@@ -289,18 +427,34 @@ def build_fuzz_server(ctx: dict):
                         "need their own harness. Do not target these.",
                 "files": [f for f in oc.unreachable_files if f.endswith((".c", ".cc", ".cpp"))][:20],
             },
-            "never_executed_functions": [describe(f) for f in dark[:limit]],
-            "partially_covered_functions": [describe(f) for f in partial[:limit]],
+            "never_executed_functions": [describe(f) for f in dark_sel],
+            "partially_covered_functions": [describe(f) for f in partial_sel],
+            "selection": {
+                "note": ("These are a SAMPLE drawn from the top of the "
+                         "ranking, not the ranking itself, and the order is "
+                         "not significance. Judge them on what you read in "
+                         "the source. Targets an earlier cycle already proved "
+                         "it could reach have been removed, and ones that "
+                         "resisted an attempt carry `prior_attempts` and were "
+                         "ranked lower."),
+                "never_executed_pool": dark_pool,
+                "partially_covered_pool": partial_pool,
+                "already_unlocked_and_withheld": dark_done + partial_done,
+                "sampled": bool(CONFIG.target_sample),
+            },
             "call_graph": ({
                 "entry": graph.entry,
                 "functions_reachable_from_entry": len(depths) if depths else 0,
                 "limits": cg.KNOWN_LIMITS,
             } if graph else {"error": "unavailable (set FUZZ_SOURCE_DIR)"}),
             "how_to_target": (
-                "1. trace_to_target(function) gives the call path from the "
-                "harness entry and names the FRONTIER — the one call where "
-                "coverage stops. Read that caller to find the gate. "
-                "2. hunt(functions=[...]) proves you reached a NEVER-EXECUTED "
+                "1. Choose a target from these samples on the merits — the "
+                "dark code you think you can actually gate your way into. "
+                "2. OPTIONAL: trace_to_target(function) gives the call path "
+                "from the harness entry and names the FRONTIER — the one call "
+                "where coverage stops. Worth it when you cannot see from the "
+                "source how the target is reached; skip it when you can. "
+                "3. hunt(functions=[...]) proves you reached a NEVER-EXECUTED "
                 "function. hunt(target_lines={file, lines}) proves you reached "
                 "specific uncovered LINES of a function that already runs. "
                 "Targets are checked against the digest: naming code that is "
@@ -345,6 +499,8 @@ def build_fuzz_server(ctx: dict):
                         "hint": schema_hint()})
 
         oc = ctx.get("coverage") or getattr(snap, "ossfuzz_coverage", None)
+        if oc is not None:
+            ctx["coverage"] = oc
         target_file = str(args.get("target_file") or "")
 
         # --- validate the targets BEFORE spending a replay ------------------
@@ -413,6 +569,10 @@ def build_fuzz_server(ctx: dict):
                 replay_error = str(e)[:200]
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+
+        # The ledger is written from the REPLAY result, not from the agent's
+        # claim: a target counts as unlocked only when llvm-cov saw it run.
+        _record_targets(ctx, wanted, reached, want_file, want_lines, reached_lines)
 
         gate_open = bool(reached or reached_lines) or not cover_replay.available()
         result: dict[str, Any] = {
