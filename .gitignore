@@ -13,9 +13,12 @@ __pycache__/
 .pytest_cache/
 
 # --- agent runtime output ---
-staging/
-accepted/
-corpus/
+# Anchored to the repo root. Unanchored, these match at ANY depth: in the
+# sibling ofm repo a bare "build/" silently hid a whole source package, and
+# a package named corpus/ or staging/ here would vanish the same way.
+/staging/
+/accepted/
+/corpus/
 agent_memory.json
 cycle_report.json
 
