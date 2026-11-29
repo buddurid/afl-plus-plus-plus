@@ -1,5 +1,10 @@
 # --- secrets ---
+# .env alone did not cover .env.backup-173702, which a routine
+# `git add -A` then offered up with an API key in it.
 .env
+.env.*
+*.env
+!*.env.example
 
 # --- python ---
 __pycache__/

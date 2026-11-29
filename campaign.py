@@ -116,8 +116,29 @@ def run_agent_cycle(cycle: int, run_dir: Path, env: dict, cap_sec: int,
                        report=report)
 
 
+def target_env(target: Target) -> dict:
+    """The agent settings that follow directly from the ofm target.
+
+    These used to be six absolute paths repeated in .env, which had to be
+    edited in lockstep on every retarget and disagreed silently when they
+    were not. ofm.toml already knows the project and the fuzzer; everything
+    here is derived from them.
+
+    What stays in .env is what ofm genuinely cannot know: where the source
+    is, which file holds the harness, how that harness decodes its input.
+    """
+    return {
+        "FUZZ_COVERAGE_BIN": target.fuzzer,
+        "FUZZ_COVERAGE_DIR": str(target.coverage_dir),
+        "FUZZ_MINIMIZE_BIN": target.fuzzer,
+        "FUZZ_MINIMIZE_BUILD_DIR": str(target.out_dir),
+        "FUZZ_TARGET_DIR": str(target.out_dir),
+        "FUZZ_TARGET_CMD": str(target.out_dir / target.fuzzer),
+    }
+
+
 def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
-              output_dir: Path) -> dict:
+              output_dir: Path, target: Target | None = None) -> dict:
     """The agent's environment for one cycle.
 
     Everything the agent reads about *where* things are is computed here, so
@@ -125,6 +146,8 @@ def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
     agent's own knobs (model, budgets, gates) still come from .env.
     """
     env = dict(os.environ)
+    if target is not None:
+        env.update(target_env(target))
     env.update({
         "FUZZ_OSSFUZZ_REPORT_DIR": str(digest_dir or ""),
         "FUZZ_CORPUS_DIR": str(corpus_dir),
@@ -239,7 +262,7 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
         if with_agent:
             run_research(run_dir, cycle_env(
                 run_dir, timeline.latest_digest_dir(), corpus_dir,
-                campaign.queue_dir(), output_dir))
+                campaign.queue_dir(), output_dir, target))
 
         prev_stats = read_stats(target, campaign_out)
         slot = 0
@@ -287,7 +310,7 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
             if digest_dir is None:
                 log("no digest yet — the agent will have no target pools")
             env = cycle_env(run_dir, digest_dir, working_corpus,
-                            campaign.queue_dir(), output_dir)
+                            campaign.queue_dir(), output_dir, target)
             result = run_agent_cycle(slot, run_dir, env, cap_sec, mode=mode)
             result.injected = injector.inject_dir_contents(output_dir)
 
