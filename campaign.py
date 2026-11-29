@@ -272,6 +272,15 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
                         f"{target.project}/{target.fuzzer} coverage")
         timeline.log_last()
 
+    # Study the target BEFORE the fuzzer starts. Research took thirteen
+    # minutes of a sixty-minute campaign when it ran after the clock had
+    # started -- a fifth of the run spent reading source while AFL waited
+    # for a cycle that could no longer fit.
+    if with_agent:
+        run_research(run_dir, cycle_env(
+            run_dir, None, corpus_dir, campaign.queue_dir(), output_dir,
+            target))
+
     with campaign.start(warmup=warmup):
         # Baseline BEFORE the first cycle. Snapshots otherwise exist only
         # after a cycle, so cycle 1 would have no coverage of its own and
@@ -287,11 +296,6 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
             else:
                 log("baseline tick (live queue; no --baseline-corpus given)")
                 take_tick("baseline")
-
-        if with_agent:
-            run_research(run_dir, cycle_env(
-                run_dir, timeline.latest_digest_dir(), corpus_dir,
-                campaign.queue_dir(), output_dir, target))
 
         prev_stats = read_stats(target, campaign_out)
         slot = 0
