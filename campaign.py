@@ -177,7 +177,8 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
         cap_sec: int, mode: str = "sdk", with_agent: bool = True,
         seeds: Path | None = None, foreign_dirs: list[Path] | None = None,
         container_name: str = "agent_campaign", skip_growth_pct: float = 0.0,
-        warmup: int = 180, tick: bool = True) -> list[CycleResult]:
+        warmup: int = 180, tick: bool = True,
+        baseline_corpus: Path | None = None) -> list[CycleResult]:
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     campaign_out = run_dir / "afl_out"
@@ -203,11 +204,11 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
         container_name=container_name, seconds=seconds,
         log_path=run_dir / "campaign.log")
 
-    def take_tick(label: str) -> None:
+    def take_tick(label: str, corpus: Path | None = None) -> None:
         if not tick:
             return
         campaign.chown()
-        queue = campaign.queue_dir()
+        queue = Path(corpus) if corpus else campaign.queue_dir()
         if not queue.is_dir():
             return
         index = timeline.next_tick
@@ -224,8 +225,16 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
         # after a cycle, so cycle 1 would have no coverage of its own and
         # would fall back to whatever static path .env happens to name.
         if tick:
-            log("baseline tick (before the first cycle)")
-            take_tick("baseline")
+            # Tick 0 is what every later number is a gain over. Prefer the
+            # corpus the campaign resumed from: measuring against the live
+            # queue three minutes in silently credits the import to the
+            # fuzzer and makes runs with different warmups incomparable.
+            if baseline_corpus:
+                log(f"baseline tick: {baseline_corpus}")
+                take_tick("resumed corpus", corpus=Path(baseline_corpus))
+            else:
+                log("baseline tick (live queue; no --baseline-corpus given)")
+                take_tick("baseline")
 
         if with_agent:
             run_research(run_dir, cycle_env(
@@ -329,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seeds", help="AFL -i dir (one input is enough)")
     p.add_argument("--foreign", action="append",
                    help="extra -F dir, e.g. the corpus being resumed from")
+    p.add_argument("--baseline-corpus",
+                   help="corpus to measure tick 0 against (normally the same "
+                        "directory passed to --foreign)")
     p.add_argument("--container-name", default="agent_campaign")
     p.add_argument("--skip-growth-pct", type=float, default=0.0)
     p.add_argument("--warmup", type=int, default=180)
@@ -345,7 +357,9 @@ def main(argv: list[str] | None = None) -> int:
             foreign_dirs=[Path(x) for x in (args.foreign or [])],
             container_name=args.container_name,
             skip_growth_pct=args.skip_growth_pct,
-            warmup=args.warmup, tick=not args.no_tick)
+            warmup=args.warmup, tick=not args.no_tick,
+            baseline_corpus=(Path(args.baseline_corpus)
+                             if args.baseline_corpus else None))
     except OfmError as exc:
         print(f"[campaign] {exc}", file=sys.stderr)
         return 2
