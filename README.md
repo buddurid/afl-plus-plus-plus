@@ -55,6 +55,31 @@ python -m agent.minimize --in <queue> --out <dir> # cmin a queue
 These three modules are thin shims over `cli.main`, `strategy.research` and
 `core.minimize` respectively.
 
+## Running a campaign
+
+`agent.campaign` owns the clock: it starts a fuzzing campaign, lets it run,
+and interrupts it on a timer with agent cycles. The OSS-Fuzz machinery
+(builds, the AFL process, corpus minimization, coverage replay, digests)
+comes from [oss-fuzz-manager](../oss-fuzz-manager), which this drives as a
+library.
+
+```bash
+export OFM_CONFIG=/path/to/oss-fuzz-manager/ofm.toml
+
+python -m agent.campaign \
+    --run-dir runs/today --seconds 3600 --cycle-interval 900 \
+    --foreign corpus/pulled
+```
+
+The control arm is the same command with `--no-agent`: same clock, same
+coverage snapshots, no cycles.
+
+Each cycle minimizes the live queue, resolves the freshest coverage digest,
+runs one `agent.orchestrator --once` under a wall-clock cap, and offers
+whatever it accepted to the running fuzzer through AFL's `-F` directory,
+which AFL imports mid-run. Results land in `campaign_result.json`,
+`tick_report/progress.html` and the per-cycle logs.
+
 ## Setup
 
 All configuration lives in a single `.env` file in this directory
