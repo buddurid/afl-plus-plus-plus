@@ -144,7 +144,12 @@ def target_env(target: Target, functions: list[str] | None = None) -> dict:
         "FUZZ_MINIMIZE_BIN": target.fuzzer,
         "FUZZ_MINIMIZE_BUILD_DIR": str(resolved.campaign_dir),
         "FUZZ_TARGET_DIR": str(resolved.campaign_dir),
-        "FUZZ_TARGET_CMD": str(resolved.campaign_binary),
+        # From ofm, not assembled here: how a target is fed is part of
+        # knowing what kind of target it is, and ofm is what knows that.
+        # Building this string locally once cost a whole campaign -- it
+        # dropped the "@@" placeholder, so every showmap piped to a stdin
+        # the harness never reads and timed out at 5s apiece.
+        "FUZZ_TARGET_CMD": resolved.campaign_cmd,
         "FUZZ_SYMBOL_PREFIXES": ",".join(resolved.symbol_prefixes),
     }
     # Leave a stale .env value in place rather than blanking the setting:
