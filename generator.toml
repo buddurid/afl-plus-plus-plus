@@ -1,0 +1,29 @@
+# How this agent plugs into an ofm campaign (oss-fuzz-manager's generator
+# contract). It lives here because the wiring is the agent's business: ofm
+# only learns of it when this file is passed with --generator-config.
+#
+# Paths are relative to this file. {python} is the interpreter the campaign
+# runner is using, so the agent lands in the same environment its
+# dependencies are installed in.
+
+[generator]
+command       = ["{python}", "-m", "agent.orchestrator", "--sdk", "--once"]
+setup_command = ["{python}", "-m", "agent.research"]
+cwd           = ".."          # the directory holding the agent package
+env_file      = ".env"
+cap_sec       = 780
+report_file   = "cycle_report.json"
+output_dir    = "accepted"
+
+# The agent reads FUZZ_* names; the campaign runner supplies the paths.
+[generator.env]
+FUZZ_OSSFUZZ_REPORT_DIR = "{digest_dir}"
+FUZZ_CORPUS_DIR         = "{corpus_dir}"
+FUZZ_ACCEPTED_DIR       = "{output_dir}"
+FUZZ_LIVE_QUEUE_DIRS    = "{queue_dir}"
+FUZZ_STAGING_DIR        = "{run_dir}/staging"
+FUZZ_MEMORY_PATH        = "{run_dir}/agent_memory.json"
+FUZZ_REPORT_PATH        = "{run_dir}/cycle_report.json"
+FUZZ_RESEARCH_PATH      = "{run_dir}/research_notes.json"
+FUZZ_CYCLE_LOG          = "{run_dir}/cycle_steps.log"
+ASAN_OPTIONS            = "detect_leaks=0:symbolize=0"
