@@ -17,9 +17,7 @@ from ..core import analyze, replay as cover_replay, validate_candidates
 from ..strategy.generation import (generate_for_surface, generate_for_target,
                                    generate_neighbors)
 from ..strategy.mapping import map_coverage, propose_surfaces
-from ..strategy.structured import (configured_options,
-                                   control_sweep,
-                                   default_control_field)
+from ..strategy.structured import control_sweep
 from ..strategy.types import Hypothesis
 from ..utils.scratch import make_scratch_dir
 from .memory import Memory
@@ -355,43 +353,52 @@ def _tool_validate(llm, ctx: dict, **args) -> Any:
     }
 
 
-def _tool_control_sweep(llm, ctx: dict, option_values: list | None = None,
-                        offset: int | None = None, width: int | None = None,
+def _tool_control_sweep(llm, ctx: dict, header_bytes: int | None = None,
+                        option_values: list | None = None,
+                        offset: int = 0, width: int = 4,
+                        endian: str = "big", seeds: int = 6,
                         **args) -> Any:
-    """Deterministically set a harness header control field on existing seeds.
+    """Deterministically set a header control field on existing seeds.
 
     Some harnesses gate whole features behind a control field in the input
-    header (a mode selector, flags, an options value). Byte mutation rarely
-    sets such fields coherently; this rewrites the configured field on real
-    seeds, keeping the body valid. Which field and which values are target
-    config (FUZZ_HARNESS_*), not hardcoded here.
+    header -- a mode selector, flags, an options word. Byte mutation rarely
+    sets such a field coherently, so this rewrites it on real seeds and
+    keeps their bodies valid.
+
+    The framing is the caller's to state. It used to come from FUZZ_HARNESS_*
+    settings, which meant every new target needed its header reverse
+    engineered by hand before this tool worked at all; whoever read the
+    harness already knows the answer and can simply say it.
     """
     snap = ctx.get("snapshot")
     if snap is None:
         snap = analyze()
         ctx["snapshot"] = snap
-    header_bytes = CONFIG.harness_header_bytes
-    if header_bytes <= 0:
-        return {"error": "no harness header configured (FUZZ_HARNESS_HEADER_BYTES)"}
-    vals = option_values or configured_options()
-    if not vals:
-        return {"error": "no option_values given and none configured "
-                         "(FUZZ_HARNESS_OPTIONS)"}
     try:
-        vals = [int(v, 0) if isinstance(v, str) else int(v) for v in vals]
+        header_bytes = int(header_bytes or 0)
+    except (TypeError, ValueError):
+        return {"error": "header_bytes must be an integer"}
+    if header_bytes <= 0:
+        return {"error": "header_bytes is required: how many bytes the "
+                         "harness reads before the payload"}
+    if not option_values:
+        return {"error": "option_values is required: the control values to "
+                         "write, from reading the harness"}
+    try:
+        vals = [int(v, 0) if isinstance(v, str) else int(v)
+                for v in option_values]
     except (TypeError, ValueError):
         return {"error": "option_values must be integers"}
-    if offset is None or width is None:
-        doff, dwidth = default_control_field()
-        offset = doff if offset is None else offset
-        width = dwidth if width is None else width
-    cands = control_sweep(snap.top_seeds(CONFIG.harness_sweep_seeds),
-                          header_bytes, vals, offset=offset, width=width)
+    if endian not in ("big", "little"):
+        return {"error": "endian must be 'big' or 'little'"}
+
+    cands = control_sweep(snap.top_seeds(seeds), header_bytes, vals,
+                          offset=offset, width=width, endian=endian)
     ctx.setdefault("candidates", []).extend(cands)
     ctx["generated_total"] = ctx.get("generated_total", 0) + len(cands)
     return {"generated": len(cands), "strategy": "control_sweep",
             "header_bytes": header_bytes, "control_field": f"{offset}:{width}",
-            "option_values": vals}
+            "endian": endian, "option_values": vals}
 
 
 def _tool_finalize_cycle(llm, ctx: dict, summary: str = "", **args) -> Any:

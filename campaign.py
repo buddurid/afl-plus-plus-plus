@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ossfuzz_manager.campaign import Campaign, Injector, imported_inputs, read_stats
+from ossfuzz_manager.build import resolve
 from ossfuzz_manager.config import Target
 from ossfuzz_manager.corpus import minimize
 from ossfuzz_manager.coverage import Snapshot, Timeline, count_inputs, measure
@@ -116,25 +117,53 @@ def run_agent_cycle(cycle: int, run_dir: Path, env: dict, cap_sec: int,
                        report=report)
 
 
-def target_env(target: Target) -> dict:
-    """The agent settings that follow directly from the ofm target.
+def target_env(target: Target, functions: list[str] | None = None) -> dict:
+    """Everything about the target that ofm can work out for itself.
 
-    These used to be six absolute paths repeated in .env, which had to be
-    edited in lockstep on every retarget and disagreed silently when they
-    were not. ofm.toml already knows the project and the fuzzer; everything
-    here is derived from them.
+    This used to be nine settings in .env -- six build paths plus the source
+    directory, the harness file and the project's symbol prefixes -- which
+    had to be edited in lockstep on every retarget and disagreed silently
+    when they were not. `ofm target` resolves all of them from a project and
+    a harness name, so those two are the only things anybody states.
 
-    What stays in .env is what ofm genuinely cannot know: where the source
-    is, which file holds the harness, how that harness decodes its input.
+    `functions` is the function list from the current coverage digest; given
+    it, the symbol prefixes are measured from the target's own symbols
+    rather than guessed from its name.
     """
-    return {
+    resolved = resolve(target, functions)
+    env = {
         "FUZZ_COVERAGE_BIN": target.fuzzer,
-        "FUZZ_COVERAGE_DIR": str(target.coverage_dir),
+        "FUZZ_COVERAGE_DIR": str(resolved.coverage_dir),
         "FUZZ_MINIMIZE_BIN": target.fuzzer,
-        "FUZZ_MINIMIZE_BUILD_DIR": str(target.out_dir),
-        "FUZZ_TARGET_DIR": str(target.out_dir),
-        "FUZZ_TARGET_CMD": str(target.out_dir / target.fuzzer),
+        "FUZZ_MINIMIZE_BUILD_DIR": str(resolved.campaign_dir),
+        "FUZZ_TARGET_DIR": str(resolved.campaign_dir),
+        "FUZZ_TARGET_CMD": str(resolved.campaign_binary),
+        "FUZZ_SYMBOL_PREFIXES": ",".join(resolved.symbol_prefixes),
     }
+    # Leave a stale .env value in place rather than blanking the setting:
+    # a build whose source mount was cleaned should not silently turn into
+    # "there is no source", which reads as a target with nothing to read.
+    if resolved.source_dir:
+        env["FUZZ_SOURCE_DIR"] = str(resolved.source_dir)
+    else:
+        log("source directory not found; keeping FUZZ_SOURCE_DIR from .env")
+    if resolved.harness_file:
+        env["FUZZ_HARNESS_FILE"] = str(resolved.harness_file)
+    else:
+        log("harness file not found; keeping FUZZ_HARNESS_FILE from .env")
+    return env
+
+
+def _digest_functions(digest_dir) -> list[str] | None:
+    """Function names from a coverage digest, for symbol-prefix detection."""
+    if not digest_dir:
+        return None
+    try:
+        from ossfuzz_manager.coverage import Digest
+
+        return [f.name for f in Digest.load(digest_dir).functions]
+    except Exception:                              # noqa: BLE001 - optional
+        return None
 
 
 def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
@@ -147,7 +176,7 @@ def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
     """
     env = dict(os.environ)
     if target is not None:
-        env.update(target_env(target))
+        env.update(target_env(target, _digest_functions(digest_dir)))
     env.update({
         "FUZZ_OSSFUZZ_REPORT_DIR": str(digest_dir or ""),
         "FUZZ_CORPUS_DIR": str(corpus_dir),

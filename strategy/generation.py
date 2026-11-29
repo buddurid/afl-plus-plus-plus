@@ -10,7 +10,7 @@ import time
 from ..config import CONFIG
 from ..core import CoverageSnapshot, Seed
 from ..llm import LLM
-from .encoders import encode_candidate, encoder_name, schema_hint
+from .encoders import encode_candidate, schema_hint
 from .types import AttackSurface, Candidate, Hypothesis
 
 
@@ -99,10 +99,10 @@ Give exactly {count} input(s).
 """
 
 
-EXAMPLE_FIELDS = {
-    "raw": '"text": "the input"',
-    "header_strings": '"header": [0, 0, 0], "strings": ["name", "the document"]',
-}
+#: One example shape. Which encoding applies is decided by what the model
+#: emits, so the prompt shows the simple case and the schema hint explains
+#: the framed one.
+EXAMPLE_FIELDS = '"text": "the input"'  
 
 
 def _decode(data_b64: str, max_size: int | None = None) -> bytes | None:
@@ -246,10 +246,11 @@ def _harness_source() -> str:
     helper definitions. Bounded in size (FUZZ_HARNESS_CONTEXT_BYTES) so the
     generation request stays within provider request-time limits.
     """
-    from ..analysis.harness import load_harness_context
+    from ..analysis.harness import (DEFAULT_CONTEXT_BYTES,
+                                    load_harness_context)
 
     text = load_harness_context(CONFIG.harness_file,
-                                total_budget=CONFIG.harness_context_bytes)
+                                total_budget=DEFAULT_CONTEXT_BYTES)
     return text or ""
 
 
@@ -390,7 +391,7 @@ def generate_for_target(llm: LLM, target: dict, snap: CoverageSnapshot,
     system = TARGET_SYSTEM.format(
         max_size=candidate_bytes, count=per_call,
         schema_hint=schema_hint(),
-        example_fields=EXAMPLE_FIELDS.get(encoder_name(), EXAMPLE_FIELDS["raw"]))
+        example_fields=EXAMPLE_FIELDS)
     max_tokens = _generation_max_tokens(per_call, candidate_bytes)
 
     out: list[Candidate] = []
@@ -456,32 +457,6 @@ def _collect_candidates(data: dict, candidate_bytes: int,
         seen.add(raw)
         out.append(Candidate(data=raw, reasoning=str(item.get("reasoning", ""))))
     return out
-
-
-def deterministic_candidates(snap: CoverageSnapshot,
-                             count: int) -> list[Candidate]:
-    """Candidates built without the LLM, for when the provider is unusable.
-
-    Rewrites the harness's header control field across real seeds. That is the
-    one structural edit we can make correctly from configuration alone, and it
-    is exactly the edit byte mutation almost never makes coherently — so it
-    remains worth trying even when it is the only option left.
-
-    Returns [] when no harness header is configured; the caller then simply
-    has no candidates, which is honest.
-    """
-    from .structured import configured_options, control_sweep, default_control_field
-
-    if CONFIG.harness_header_bytes <= 0:
-        return []
-    values = configured_options()
-    if not values:
-        return []
-
-    offset, width = default_control_field()
-    seeds = snap.top_seeds(CONFIG.harness_sweep_seeds)
-    return control_sweep(seeds, CONFIG.harness_header_bytes, values,
-                         offset=offset, width=width)[:count]
 
 
 def _log_failure(target: dict, error: Exception | None) -> None:

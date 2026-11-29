@@ -106,50 +106,46 @@ def test_provider_env() -> None:
 
 
 def test_spec_encoding() -> None:
-    """A spec the agent sends must come out with the configured framing."""
-    saved = {k: os.environ.get(k) for k in
-             ("FUZZ_INPUT_ENCODER", "FUZZ_HARNESS_HEADER_FIELDS",
-              "FUZZ_HARNESS_HEADER_ENDIAN")}
-    try:
-        os.environ.update({
-            "FUZZ_INPUT_ENCODER": "header_strings",
-            "FUZZ_HARNESS_HEADER_FIELDS": "0:4 4:4 8:4",
-            "FUZZ_HARNESS_HEADER_ENDIAN": "big",
-        })
-        cfg = _reload_config()
+    """A spec is encoded by its own shape, with nothing read from config.
 
-        import agent.strategy.encoders as enc
-        import agent.loop.sdk_tools as st
-        enc.CONFIG = cfg
-        st.CONFIG = cfg
+    The framing used to come from FUZZ_HARNESS_* settings, so a new target
+    could not produce a framed input at all until someone reverse
+    engineered its header by hand and wrote it into .env. The model reads
+    the harness anyway; it states the bytes it wants.
+    """
+    import agent.loop.sdk_tools as st
 
-        cands, problems = st._encode_specs([
-            {"header": [4, 0, 0], "strings": ["doc.xml", "<r/>"],
-             "reasoning": "enable DTD validation"},
-            {"text": "plain"},
-            {"nothing": "useful"},
-        ])
-        assert len(cands) == 2, (len(cands), problems)
-        data = cands[0].data
-        # Big-endian, as the harness decodes it — a little-endian header here
-        # is the bug that made control_sweep set the wrong option.
-        assert data[:4] == b"\x00\x00\x00\x04", data[:12].hex()
-        assert data[4:12] == b"\x00" * 8, data[:12].hex()
-        # Strings are delimited by backslash-newline.
-        assert b"doc.xml\\\n" in data, data
-        assert b"<r/>\\\n" in data, data
-        assert cands[0].reasoning == "enable DTD validation"
-        # The unusable spec must be reported, not silently dropped.
-        assert any("spec[2]" in p for p in problems), problems
-        print("  spec encoding OK:", data[:24].hex(), "| problems:", problems)
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        _reload_config()
+    cands, problems = st._encode_specs([
+        # A harness that reads three big-endian 32-bit fields, then a payload.
+        {"parts": [{"u32be": 4}, {"u32be": 0}, {"u32be": 0},
+                   {"text": "doc.xml"}, {"text": "<r/>"}],
+         "reasoning": "enable DTD validation"},
+        {"text": "plain"},
+        {"hex": "deadbeef"},
+        {"nothing": "useful"},
+    ])
+    assert len(cands) == 3, (len(cands), problems)
 
+    data = cands[0].data
+    assert data[:4] == b"\x00\x00\x00\x04", data[:12].hex()
+    assert data[4:12] == b"\x00" * 8, data[:12].hex()
+    assert data[12:] == b"doc.xml<r/>", data[12:]
+    assert cands[0].reasoning == "enable DTD validation"
+
+    assert cands[1].data == b"plain"
+    assert cands[2].data == bytes.fromhex("deadbeef")
+    # The unusable spec is reported, not silently dropped.
+    assert any("spec[3]" in p for p in problems), problems
+
+    # Every integer form, little and big endian.
+    only, _ = st._encode_specs([{"parts": [
+        {"u8": 255}, {"u16be": 258}, {"u16le": 258},
+        {"u32le": 1}, {"u64be": 1},
+    ]}])
+    assert only[0].data == (b"\xff" + b"\x01\x02" + b"\x02\x01"
+                            + b"\x01\x00\x00\x00"
+                            + b"\x00" * 7 + b"\x01"), only[0].data.hex()
+    print("  spec encoding OK:", data[:24].hex(), "| problems:", problems)
 
 def test_deadline_hook() -> None:
     """The hook must deny a late call and always let finalize through."""

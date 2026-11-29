@@ -78,38 +78,10 @@ class Config:
     # Timeout (seconds) for one coverage run+digest.
     coverage_timeout: int = env_int("FUZZ_COVERAGE_TIMEOUT", 600)
 
-    # --- Harness structure (structured-input generation) --------------------
-    # Some harnesses start their input with a header of control fields (a mode
-    # selector, flags, sizes) followed by the payload. Set the header size so
-    # the agent can rewrite those control values deliberately (control_sweep),
-    # once the LLM has read the harness source to learn the actual layout.
-    harness_header_bytes: int = env_int("FUZZ_HARNESS_HEADER_BYTES", 0)
-    # Control values to sweep (comma/space separated ints worth trying).
-    harness_options: str = env("FUZZ_HARNESS_OPTIONS", "")
-    # How many top seeds the sweep rewrites per call.
-    harness_sweep_seeds: int = env_int("FUZZ_HARNESS_SWEEP_SEEDS", 6)
-    # Which header field control_sweep edits by default: "offset:width".
-    harness_control_field: str = env("FUZZ_HARNESS_CONTROL_FIELD", "0:4")
-    # Full header field layout for describing the header to the LLM,
-    # e.g. "0:4,4:4,8:4" (offset:width, comma-separated). Optional.
-    harness_header_fields: str = env("FUZZ_HARNESS_HEADER_FIELDS", "")
-    # Byte order of those header fields, "little" or "big". Getting this wrong
-    # is silent and total: the target reads a completely different value than
-    # the one you meant to set, so every control sweep tests nonsense.
-    # Check how the harness decodes the field before trusting the default.
-    harness_header_endian: str = env("FUZZ_HARNESS_HEADER_ENDIAN", "little")
-    # How the agent turns a model's description of an input into bytes.
-    # "raw" takes text/hex/base64 verbatim; other encoders build the framing
-    # the harness expects. See agent/strategy/encoders.py.
-    input_encoder: str = env("FUZZ_INPUT_ENCODER", "raw")
     # Path to the fuzz harness source. Given to the LLM so it can learn the
     # exact input format and scope dark-feature analysis to what this harness
     # can actually reach. The harness's own local #includes are followed too.
     harness_file: str = env("FUZZ_HARNESS_FILE", "")
-    # Max bytes of harness + included helper sources to feed the LLM. Keep it
-    # small enough that the generation request fits the provider's request-time
-    # limit (free endpoints often time out at ~120s on large prompts).
-    harness_context_bytes: int = env_int("FUZZ_HARNESS_CONTEXT_BYTES", 5000)
 
     # --- Symbol / entry-point heuristics (target-agnostic) ------------------
     # Comma-separated prefixes that identify the target's PUBLIC API symbols

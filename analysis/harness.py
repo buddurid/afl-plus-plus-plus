@@ -50,6 +50,11 @@ def _sibling_impl(header: Path) -> Path | None:
     return None
 
 
+#: How much harness source to hand a model. A prompt budget, not a
+#: property of any particular target.
+DEFAULT_CONTEXT_BYTES = 4000
+
+
 def load_harness_context(harness_file: str, extra_roots: list[str] | None = None,
                          total_budget: int = 20000, per_file: int = 12000,
                          max_files: int = 8) -> str:

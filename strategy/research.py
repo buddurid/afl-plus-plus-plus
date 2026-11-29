@@ -30,7 +30,7 @@ from typing import Any
 
 from ..config import CONFIG
 from ..analysis.subsystems import build_subsystems, extract_function_source, rank_subsystems
-from ..analysis.harness import load_harness_context
+from ..analysis.harness import DEFAULT_CONTEXT_BYTES, load_harness_context
 from ..llm import LLM, get_llm
 
 
@@ -173,7 +173,7 @@ def run_research(llm: LLM | None = None, source_dir: str | None = None,
         base["out_of_scope"] = [f"{s.file} ({s.pct}%)" for s in untouched[:12]]
 
     harness = load_harness_context(CONFIG.harness_file,
-                                   total_budget=CONFIG.harness_context_bytes)
+                                   total_budget=DEFAULT_CONTEXT_BYTES)
     dark_src = _dark_source_excerpts(source_dir, oc, budget=CONFIG.research_source_bytes)
 
     notes = dict(base)

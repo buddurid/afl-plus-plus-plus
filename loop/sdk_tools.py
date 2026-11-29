@@ -55,39 +55,32 @@ def _ok(payload: Any) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 # What the agent sends instead of raw bytes. The framing (field widths, byte
-# order, delimiters) is applied by the configured encoder, so the agent never
-# computes an encoding and cannot get the framing wrong.
 SPEC_SCHEMA = {
     "type": "object",
     "properties": {
         "specs": {
             "type": "array",
-            "description": "Inputs to build, in the encoder's own terms.",
+            "description": "Inputs to build, as bytes you have worked out "
+                           "from the harness source.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "header": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "description": "One integer per configured header "
-                                       "field, in order. Widths and byte "
-                                       "order are applied for you.",
-                    },
-                    "strings": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Strings written after the header, in "
-                                       "order. Delimiters are applied for you.",
-                    },
                     "text": {"type": "string",
-                             "description": "Payload as text (alternative to "
-                                            "`strings`)."},
+                             "description": "The whole input, as text."},
                     "hex": {"type": "string",
-                            "description": "Payload as lowercase hex, for "
-                                           "binary formats."},
-                    "url": {"type": "string",
-                            "description": "Document name, when the format "
-                                           "carries one."},
+                            "description": "The whole input, as lowercase "
+                                           "hex with no separators."},
+                    "parts": {
+                        "type": "array",
+                        "description": "For a harness that reads a fixed "
+                                       "header before the payload: the "
+                                       "segments in order. Each is "
+                                       "{\"text\": ...}, {\"hex\": ...}, or "
+                                       "one integer field written as "
+                                       "{\"u32be\": N} (also u8, u16be, "
+                                       "u16le, u32le, u64be, u64le).",
+                        "items": {"type": "object"},
+                    },
                     "reasoning": {"type": "string",
                                   "description": "Which gated feature this is "
                                                  "meant to reach, and why."},
@@ -151,7 +144,7 @@ def _encode_specs(specs: Any) -> tuple[list[Candidate], list[str]]:
             continue
         if not data:
             problems.append(
-                f"spec[{i}]: produced no bytes — supply `strings`, `text` or `hex`")
+                f"spec[{i}]: produced no bytes — supply `text`, `hex` or `parts`")
             continue
         candidates.append(Candidate(data=data,
                                     reasoning=str(spec.get("reasoning", ""))[:400]))
@@ -622,21 +615,36 @@ def build_fuzz_server(ctx: dict):
         return _ok(result)
 
     @tool("control_sweep",
-          "Deterministically rewrite the harness header control field across "
-          "real corpus seeds, keeping their bodies valid. Use for features "
-          "gated behind a header flag, which mutation rarely sets coherently.",
+          "Rewrite a fixed header field across real corpus seeds, keeping "
+          "their bodies valid. For features gated behind a header flag, "
+          "which mutation rarely sets coherently. You state the framing: "
+          "read it out of the harness source first.",
           {"type": "object",
            "properties": {
+               "header_bytes": {"type": "integer",
+                                "description": "bytes the harness reads "
+                                               "before the payload"},
                "option_values": {"type": "array", "items": {"type": "integer"},
-                                 "description": "Values to write into the field."},
-               "offset": {"type": "integer", "description": "Field offset in bytes."},
-               "width": {"type": "integer", "description": "Field width in bytes."},
-           }})
+                                 "description": "control values to write"},
+               "offset": {"type": "integer",
+                          "description": "byte offset of the field (default 0)"},
+               "width": {"type": "integer",
+                         "description": "field width in bytes (default 4)"},
+               "endian": {"type": "string", "enum": ["big", "little"],
+                          "description": "byte order of the field"},
+               "seeds": {"type": "integer",
+                         "description": "how many top seeds to rewrite"},
+           },
+           "required": ["header_bytes", "option_values"]})
     async def control_sweep(args: dict[str, Any]) -> dict[str, Any]:
-        return _ok(_tool_control_sweep(None, ctx,
-                                       option_values=args.get("option_values"),
-                                       offset=args.get("offset"),
-                                       width=args.get("width")))
+        return _ok(_tool_control_sweep(
+            None, ctx,
+            header_bytes=args.get("header_bytes"),
+            option_values=args.get("option_values"),
+            offset=int(args.get("offset") or 0),
+            width=int(args.get("width") or 4),
+            endian=args.get("endian") or "big",
+            seeds=int(args.get("seeds") or 6)))
 
     @tool("validate_candidates",
           "Replay everything staged against the target. A candidate is "

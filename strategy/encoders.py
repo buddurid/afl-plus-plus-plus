@@ -31,23 +31,6 @@ class EncodeError(ValueError):
 # --------------------------------------------------------------------------- #
 
 
-def header_endian() -> str:
-    return "big" if CONFIG.harness_header_endian.strip().lower() == "big" else "little"
-
-
-def header_layout() -> list[tuple[int, int]]:
-    """[(offset, width), ...] from FUZZ_HARNESS_HEADER_FIELDS."""
-    spec = CONFIG.harness_header_fields or CONFIG.harness_control_field or ""
-    layout: list[tuple[int, int]] = []
-    for part in spec.replace(",", " ").split():
-        try:
-            offset, width = part.split(":", 1)
-            layout.append((int(offset), int(width)))
-        except ValueError:
-            continue
-    return layout
-
-
 def _payload_bytes(spec: dict) -> bytes:
     """The raw payload a spec carries, in whichever form it used."""
     text = spec.get("text")
@@ -83,101 +66,78 @@ def encode_raw(spec: dict) -> bytes:
     return _payload_bytes(spec)
 
 
-def encode_header_strings(spec: dict) -> bytes:
-    """A fixed-width integer header, then backslash-newline delimited strings.
+_INT_FORMS = {
+    "u8": (1, "big"), "u16be": (2, "big"), "u16le": (2, "little"),
+    "u32be": (4, "big"), "u32le": (4, "little"),
+    "u64be": (8, "big"), "u64le": (8, "little"),
+}
 
-    This is the shape of OSS-Fuzz's FuzzedDataProvider-style helpers: a few
-    control integers, then a sequence of strings where `\\` + newline ends a
-    string and `\\\\` escapes a backslash. Everything about it is read from
-    config — the field layout, the widths and the byte order — so the encoder
-    itself knows nothing about any particular project.
 
-    The model supplies `header` (integers, one per configured field) and
-    `strings`; when it supplies `text` instead, that becomes the final string
-    and `url` (or a default) the one before it.
+def _part_bytes(part) -> bytes:
+    """One segment of a `parts` list.
+
+    A segment is either a payload ({"text"} / {"hex"}) or a single integer
+    written at a stated width and byte order ({"u32be": 4}). That is enough
+    to express any fixed framing a harness imposes -- length prefixes,
+    option words, magic numbers -- without this module, or anyone's config,
+    knowing which harness is in front of it.
     """
-    layout = header_layout()
-    if not layout:
-        raise EncodeError("encoder 'header_strings' needs FUZZ_HARNESS_HEADER_FIELDS")
+    if isinstance(part, (str, bytes)):
+        return part.encode("utf-8", errors="replace") if isinstance(part, str) else part
+    if not isinstance(part, dict):
+        return b""
+    for form, (width, endian) in _INT_FORMS.items():
+        if form in part:
+            try:
+                value = int(part[form]) & ((1 << (8 * width)) - 1)
+            except (TypeError, ValueError):
+                raise EncodeError(f"{form} needs an integer, got {part[form]!r}")
+            return value.to_bytes(width, endian)
+    return _payload_bytes(part)
 
-    values = spec.get("header")
-    if not isinstance(values, (list, tuple)):
-        values = []
 
-    endian = header_endian()
-    size = max(offset + width for offset, width in layout)
-    header = bytearray(size)
-    for i, (offset, width) in enumerate(layout):
-        try:
-            value = int(values[i]) if i < len(values) else 0
-        except (TypeError, ValueError):
-            value = 0
-        value &= (1 << (8 * width)) - 1
-        header[offset:offset + width] = value.to_bytes(width, endian)
-
-    strings = spec.get("strings")
-    if not isinstance(strings, (list, tuple)) or not strings:
-        payload = _payload_bytes(spec)
-        if not payload:
-            return b""
-        url = spec.get("url")
-        url = url if isinstance(url, str) and url else "doc"
-        strings = [url, payload]
-
-    out = bytearray(header)
-    for item in strings:
-        out += _escape_string(item)
+def encode_parts(spec: dict) -> bytes:
+    """Concatenate the segments of a `parts` list, in order."""
+    parts = spec.get("parts")
+    if not isinstance(parts, (list, tuple)):
+        return b""
+    out = bytearray()
+    for part in parts:
+        out += _part_bytes(part)
     return bytes(out)
 
 
-def _escape_string(item) -> bytes:
-    r"""Escape one string for the backslash-newline framing.
-
-    A literal backslash doubles; the string is terminated by `\` + `\n`.
-    Mirrors the reader exactly: it ends a string only on `\` immediately
-    followed by a newline.
-    """
-    if isinstance(item, bytes):
-        raw = item
-    else:
-        raw = str(item).encode("utf-8", errors="replace")
-    return raw.replace(b"\\", b"\\\\") + b"\\\n"
-
-
+#: There is no configured encoder. Which one applies is decided by the shape
+#: of the spec the model emitted, because the model is the thing that read
+#: the harness and knows what bytes it wants.
 ENCODERS: dict[str, Callable[[dict], bytes]] = {
+    "parts": encode_parts,
     "raw": encode_raw,
-    "header_strings": encode_header_strings,
 }
+
+
+def encoder_for(spec: dict) -> str:
+    return "parts" if isinstance(spec.get("parts"), (list, tuple)) else "raw"
 
 
 # --------------------------------------------------------------------------- #
 # What the model is told to produce
 # --------------------------------------------------------------------------- #
 
-SCHEMA_HINTS = {
-    "raw": (
-        'Give each input as "text" (the input as text) when the format is '
-        'textual, or "hex" (lowercase hex bytes, no separators) when it is '
-        "binary. Do NOT use base64."
-    ),
-    "header_strings": (
-        'Give each input as:\n'
-        '  "header":  array of integers, one per header field, in order\n'
-        '  "strings": array of strings written after the header, in order\n'
-        'The framing (field widths, byte order, delimiters) is applied for '
-        'you — supply the VALUES, not the encoded bytes. Do NOT use base64.'
-    ),
-}
-
-
-def encoder_name() -> str:
-    name = (CONFIG.input_encoder or "raw").strip()
-    return name if name in ENCODERS else "raw"
+SCHEMA_HINT = (
+    'Give each input either as "text" (when the harness takes the bytes as '
+    'they are and they are textual) or "hex" (lowercase hex, no separators) '
+    'for binary. When the harness carves a fixed header out of the input '
+    'first, give "parts": an ordered list where each element is {"text": ...} '
+    ', {"hex": ...} or one integer field written as {"u32be": N} (also u8, '
+    'u16be/le, u32le, u64be/le). Work the framing out from the harness '
+    'source; nothing is added for you. Do NOT use base64.'
+)
 
 
 def schema_hint() -> str:
     """The instruction fragment describing the fields the model must emit."""
-    return SCHEMA_HINTS.get(encoder_name(), SCHEMA_HINTS["raw"])
+    return SCHEMA_HINT
 
 
 def encode_candidate(spec: dict, max_size: int | None = None) -> bytes | None:
@@ -185,7 +145,7 @@ def encode_candidate(spec: dict, max_size: int | None = None) -> bytes | None:
     if not isinstance(spec, dict):
         return None
     try:
-        raw = ENCODERS[encoder_name()](spec)
+        raw = ENCODERS[encoder_for(spec)](spec)
     except EncodeError:
         raise
     except Exception:  # noqa: BLE001 - a malformed spec is not fatal
