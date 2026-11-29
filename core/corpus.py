@@ -53,7 +53,7 @@ def load_corpus(corpus_dir: str | None = None) -> list[str]:
 
     Robust to real-world layouts: a plain directory of files, AFL++ sync dirs
     (default/queue/, */queue/), or nested project subdirs such as those
-    produced by scripts/ossfuzz_pull.py. Skips empty files and AFL++ metadata,
+    produced by `ofm corpus pull`. Skips empty files and AFL++ metadata,
     and deduplicates by content prefix so per-seed showmap work isn't wasted.
     """
     directory = corpus_dir or CONFIG.corpus_dir

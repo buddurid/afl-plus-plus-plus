@@ -1,6 +1,6 @@
 """Function coverage from the OSS-Fuzz coverage pipeline (llvm-cov).
 
-Consumes the digest.json produced by scripts/ossfuzz_coverage.py digest:
+Consumes the digest.json produced by `ofm digest` (oss-fuzz-manager):
 clang source-based coverage of the whole campaign corpus (e.g. an AFL++
 queue dir replayed through the sanitizer=coverage build).
 
@@ -102,7 +102,7 @@ class OssfuzzCoverage:
 
 
 def load_ossfuzz_coverage(report_dir: str | None = None) -> OssfuzzCoverage | None:
-    """Load digest.json written by scripts/ossfuzz_coverage.py digest.
+    """Load digest.json written by `ofm digest` (oss-fuzz-manager).
 
     Returns None when not configured or the digest is missing/unparsable.
     """

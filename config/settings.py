@@ -59,7 +59,7 @@ class Config:
     gcov_build_dir: str = env("FUZZ_GCOV_BUILD_DIR", "")
     # Command template for the gcov binary (defaults to target_cmd).
     gcov_target_cmd: str = env("FUZZ_GCOV_TARGET_CMD", "")
-    # Directory containing digest.json from scripts/ossfuzz_coverage.py digest
+    # Directory containing digest.json, as written by `ofm digest`
     # (clang source-based coverage of a real-world OSS-Fuzz target). When set,
     # function-level coverage is read from it instead of/in addition to gcov.
     ossfuzz_report_dir: str = env("FUZZ_OSSFUZZ_REPORT_DIR", "")

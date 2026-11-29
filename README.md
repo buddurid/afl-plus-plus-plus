@@ -22,7 +22,7 @@ LLM-guided fuzzing orchestrator built on AFL++ (and any OpenAI-compatible LLM en
 
 The agent is **target-agnostic and corpus-source-agnostic**: everything
 specific to a project lives in `agent/.env`. Real-world corpora (from your
-own AFL++ sessions or OSS-Fuzz) are prepared by `scripts/ossfuzz_pull.py` in
+own AFL++ sessions or OSS-Fuzz) are prepared by `ofm corpus pull` in
 the repo root — the agent itself never changes.
 
 ## Layout
@@ -135,15 +135,15 @@ From the repo root (the tool lives outside `agent/` on purpose):
 
 ```sh
 # official path (needs gcloud auth; see OSS-Fuzz "Accessing Corpora" docs)
-python3 scripts/ossfuzz_pull.py --gcloud \
+ofm corpus pull --gcloud \
   "gs://<project>-corpus.clusterfuzz-external.appspot.com/libFuzzer/<fuzz_target>" \
   --project <project>
 
 # or any public seed-corpus zip
-python3 scripts/ossfuzz_pull.py --url https://.../<target>_seed_corpus.zip --project <project>
+ofm corpus pull --url https://.../<target>_seed_corpus.zip --out corpus/
 
 # or from a local dir / zip / AFL++ session
-python3 scripts/ossfuzz_pull.py --from ~/afl_out --project mytarget
+ofm corpus pull --from ~/afl_out --out corpus/
 ```
 
 The tool flattens AFL++ sync layouts, drops `fuzzer_stats`/crash/hang
