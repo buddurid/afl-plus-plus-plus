@@ -74,6 +74,24 @@ python -m agent.campaign \
 The control arm is the same command with `--no-agent`: same clock, same
 coverage snapshots, no cycles.
 
+### Research is done once per target
+
+Before the fuzzer starts, the agent studies the target: input format,
+subsystems, which features are gated behind what. Those notes describe the
+*target*, not the run, so they are written once to
+`agent/.research/<project>_<fuzzer>.json` and reused by every later cycle
+and every later campaign.
+
+```bash
+python -m agent.campaign --run-dir runs/prep --research-only
+python -m agent.campaign --run-dir runs/prep --research-only --refresh-research
+```
+
+Doing it ahead of time is worth it: on libexif this step took thirteen
+minutes, and when it ran inside the campaign that was a fifth of the hour
+spent reading source while the fuzzer waited. A copy of the notes is left
+in each run directory so a run stays readable after the cache moves on.
+
 Each cycle minimizes the live queue, resolves the freshest coverage digest,
 runs one `agent.orchestrator --once` under a wall-clock cap, and offers
 whatever it accepted to the running fuzzer through AFL's `-F` directory,

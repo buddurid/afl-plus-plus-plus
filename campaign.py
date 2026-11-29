@@ -39,6 +39,13 @@ from ossfuzz_manager.utils import OfmError
 
 REPO = Path(__file__).resolve().parents[1]
 
+#: Where research notes live between runs. They describe the TARGET -- its
+#: input format, its subsystems, which features are gated behind what -- so
+#: they outlive any one campaign. Keeping them in the run directory meant
+#: every fresh run dir paid for them again: thirteen minutes, on libexif,
+#: for facts that had not changed.
+RESEARCH_DIR = Path(os.environ.get("FUZZ_RESEARCH_DIR", REPO / "agent" / ".research"))
+
 
 def log(msg: str) -> None:
     print(f"[campaign] {time.strftime('%H:%M:%S')} {msg}", flush=True)
@@ -167,7 +174,8 @@ def _digest_functions(digest_dir) -> list[str] | None:
 
 
 def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
-              output_dir: Path, target: Target | None = None) -> dict:
+              output_dir: Path, target: Target | None = None,
+              research: Path | None = None) -> dict:
     """The agent's environment for one cycle.
 
     Everything the agent reads about *where* things are is computed here, so
@@ -177,6 +185,9 @@ def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
     env = dict(os.environ)
     if target is not None:
         env.update(target_env(target, _digest_functions(digest_dir)))
+    research = (research if research is not None
+                else (research_path(target) if target is not None
+                      else run_dir / "research_notes.json"))
     env.update({
         "FUZZ_OSSFUZZ_REPORT_DIR": str(digest_dir or ""),
         "FUZZ_CORPUS_DIR": str(corpus_dir),
@@ -185,33 +196,63 @@ def cycle_env(run_dir: Path, digest_dir, corpus_dir: Path, queue_dir: Path,
         "FUZZ_STAGING_DIR": str(run_dir / "staging"),
         "FUZZ_MEMORY_PATH": str(run_dir / "agent_memory.json"),
         "FUZZ_REPORT_PATH": str(run_dir / "cycle_report.json"),
-        "FUZZ_RESEARCH_PATH": str(run_dir / "research_notes.json"),
+        "FUZZ_RESEARCH_PATH": str(research),
         "FUZZ_CYCLE_LOG": str(run_dir / "cycle_steps.log"),
         "ASAN_OPTIONS": "detect_leaks=0:symbolize=0",
     })
     return env
 
 
-def run_research(run_dir: Path, env: dict, cap_sec: int = 1800) -> None:
-    """Study the target once, before any cycle.
+def research_path(target: Target, base: Path | None = None) -> Path:
+    """The notes file for one project/harness pair."""
+    directory = Path(base) if base else RESEARCH_DIR
+    return directory / f"{target.project}_{target.fuzzer}.json"
 
-    The notes are a property of the target, not of the run, so an existing
-    file is reused rather than regenerated -- this used to cost several
-    minutes at the start of every campaign.
+
+def has_research(path: Path) -> bool:
+    """A notes file with something in it, as opposed to an empty stub."""
+    try:
+        return path.is_file() and path.stat().st_size > 2
+    except OSError:
+        return False
+
+
+def run_research(run_dir: Path | None, env: dict, *, cap_sec: int = 1800,
+                 refresh: bool = False) -> bool:
+    """Study the target. Returns True when usable notes exist afterwards.
+
+    Notes are a property of the target, not of the run, so they are written
+    once per project/harness and reused by every later cycle and every later
+    campaign. `refresh` forces the work again, for a target whose source has
+    moved on.
     """
     notes = Path(env["FUZZ_RESEARCH_PATH"])
-    if notes.is_file() and notes.stat().st_size > 2:
-        log(f"research: reusing {notes}")
-        return
-    log("research: studying the target")
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    if has_research(notes) and not refresh:
+        age_days = (time.time() - notes.stat().st_mtime) / 86400
+        log(f"research: reusing {notes.name} ({age_days:.1f} days old)")
+        return True
+
+    log(f"research: studying the target -> {notes}")
+    started = time.time()
     try:
         proc = subprocess.run([sys.executable, "-m", "agent.research"],
                               cwd=REPO, env=env, capture_output=True,
                               text=True, timeout=cap_sec)
-        (run_dir / "research.log").write_text(
+        target_log = (run_dir or notes.parent) / "research.log"
+        target_log.write_text(
             (proc.stdout or "") + "\n---STDERR---\n" + (proc.stderr or ""))
     except subprocess.TimeoutExpired:
-        log("research timed out; continuing without notes")
+        log(f"research timed out after {cap_sec}s; continuing without notes")
+        return has_research(notes)
+
+    took = time.time() - started
+    if has_research(notes):
+        log(f"research: done in {took:.0f}s, reused from here on")
+        return True
+    log(f"research produced nothing usable after {took:.0f}s "
+        f"(rc={proc.returncode}); cycles will run without notes")
+    return False
 
 
 # ---------------------------------------------------------------------- #
@@ -230,7 +271,8 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
         seeds: Path | None = None, foreign_dirs: list[Path] | None = None,
         container_name: str = "agent_campaign", skip_growth_pct: float = 0.0,
         warmup: int = 180, tick: bool = True,
-        baseline_corpus: Path | None = None) -> list[CycleResult]:
+        baseline_corpus: Path | None = None,
+        refresh_research: bool = False) -> list[CycleResult]:
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     campaign_out = run_dir / "afl_out"
@@ -272,14 +314,23 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
                         f"{target.project}/{target.fuzzer} coverage")
         timeline.log_last()
 
-    # Study the target BEFORE the fuzzer starts. Research took thirteen
-    # minutes of a sixty-minute campaign when it ran after the clock had
-    # started -- a fifth of the run spent reading source while AFL waited
-    # for a cycle that could no longer fit.
+    # Study the target BEFORE the fuzzer starts, and before the clock does.
+    # Research took thirteen minutes of a sixty-minute campaign when it ran
+    # afterwards -- a fifth of the run spent reading source while AFL waited
+    # for a cycle that could no longer fit. The notes are kept per target,
+    # so this is paid once and every later campaign starts informed.
+    notes = research_path(target)
     if with_agent:
         run_research(run_dir, cycle_env(
             run_dir, None, corpus_dir, campaign.queue_dir(), output_dir,
-            target))
+            target, notes), refresh=refresh_research)
+        if has_research(notes):
+            # A copy in the run directory, so a run stays readable on its
+            # own once the cache has moved on.
+            try:
+                (run_dir / "research_notes.json").write_text(notes.read_text())
+            except OSError:
+                pass
 
     with campaign.start(warmup=warmup):
         # Baseline BEFORE the first cycle. Snapshots otherwise exist only
@@ -343,7 +394,7 @@ def run(target: Target, run_dir: Path, *, seconds: int, cycle_interval: int,
             if digest_dir is None:
                 log("no digest yet — the agent will have no target pools")
             env = cycle_env(run_dir, digest_dir, working_corpus,
-                            campaign.queue_dir(), output_dir, target)
+                            campaign.queue_dir(), output_dir, target, notes)
             result = run_agent_cycle(slot, run_dir, env, cap_sec, mode=mode)
             result.injected = injector.inject_dir_contents(output_dir)
 
@@ -383,7 +434,9 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="agent.campaign",
         description="Run a fuzzing campaign with agent cycles on a timer")
-    p.add_argument("--run-dir", required=True)
+    p.add_argument("--run-dir", required=True,
+                   help="where this run writes; research notes are kept "
+                        "per target, outside it")
     p.add_argument("--seconds", type=int, default=3600)
     p.add_argument("--cycle-interval", type=int, default=900)
     p.add_argument("--cap-sec", type=int, default=780,
@@ -402,10 +455,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--warmup", type=int, default=180)
     p.add_argument("--no-tick", action="store_true")
     p.add_argument("--config", help="ofm.toml (default: OFM_CONFIG or nearest)")
+    p.add_argument("--research-only", action="store_true",
+                   help="study the target, save the notes, and stop")
+    p.add_argument("--refresh-research", action="store_true",
+                   help="redo the research even if notes already exist")
     args = p.parse_args(argv)
 
     try:
         target = Target.load(args.config)
+
+        if args.research_only:
+            run_dir = Path(args.run_dir)
+            run_dir.mkdir(parents=True, exist_ok=True)
+            notes = research_path(target)
+            ok = run_research(run_dir, cycle_env(
+                run_dir, None, run_dir / "corpus", run_dir / "queue",
+                run_dir / "accepted", target, notes),
+                refresh=args.refresh_research)
+            print(f"[campaign] notes {'ready' if ok else 'MISSING'}: {notes}")
+            return 0 if ok else 1
+
         run(target, Path(args.run_dir),
             seconds=args.seconds, cycle_interval=args.cycle_interval,
             cap_sec=args.cap_sec, mode=args.mode, with_agent=not args.no_agent,
@@ -415,7 +484,8 @@ def main(argv: list[str] | None = None) -> int:
             skip_growth_pct=args.skip_growth_pct,
             warmup=args.warmup, tick=not args.no_tick,
             baseline_corpus=(Path(args.baseline_corpus)
-                             if args.baseline_corpus else None))
+                             if args.baseline_corpus else None),
+            refresh_research=args.refresh_research)
     except OfmError as exc:
         print(f"[campaign] {exc}", file=sys.stderr)
         return 2

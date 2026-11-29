@@ -34,3 +34,6 @@ research_notes.json
 *.showmap_cache.json
 *.profraw
 *.profdata
+
+# --- cached per-target research notes ---
+.research/
