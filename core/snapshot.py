@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 
 from ..config import CONFIG
 from .corpus import Seed, load_corpus, load_live_queue
-from .edges import cache_key, load_cache, run_showmap, save_cache
+from .edges import (SIGNAL_SAMPLE, assert_signal, cache_key, load_cache, run_showmap,
+                    save_cache)
 
 
 @dataclass
@@ -88,6 +89,11 @@ def _seed_coverage(corpus_dir: str | None):
             continue
     paths += load_live_queue(seen=seen_blobs)
 
+    # Only freshly measured maps are judged: a cache hit proves nothing about
+    # whether the target is reachable right now.
+    measured: list[frozenset[int]] = []
+    checked = False
+
     for path in paths:
         try:
             with open(path, "rb") as fh:
@@ -101,6 +107,12 @@ def _seed_coverage(corpus_dir: str | None):
             edges, _failed = run_showmap(path)
             cache[key] = sorted(edges)
             dirty = True
+            if not checked:
+                measured.append(edges)
+                # Checked once, as early as possible: this is the difference
+                # between losing ten seconds and losing the cycle.
+                assert_signal(measured)
+                checked = len(measured) >= SIGNAL_SAMPLE
         yield path, data, edges
 
     if dirty:

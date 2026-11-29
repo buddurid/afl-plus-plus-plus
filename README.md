@@ -146,7 +146,19 @@ own sequence of actions. Guardrails: max `FUZZ_AGENT_MAX_STEPS` tool actions
 
 - Target invocation modes: `@@` (argv file), `-f @@` (target opens the file
   itself), `@-` (file path in place of the marker), or no marker → input
-  piped to stdin.
+  piped to stdin. For an OSS-Fuzz target it is always `@@`, and `FUZZ_TARGET_CMD`
+  comes from `resolve().campaign_cmd` rather than being assembled here —
+  how a target is fed is part of knowing what kind of target it is.
+- **A target that returns no signal raises.** After the first
+  `SIGNAL_SAMPLE` freshly measured inputs, `assert_signal()` fails the
+  snapshot if every map is empty (the input never reached the target) or
+  every map is identical (the target ran but never saw the input). Both
+  otherwise look like a corpus of uninteresting inputs: nothing is ever
+  accepted, no error appears anywhere, and the campaign reports zeroes for
+  as long as you let it run. This invariant knows nothing about the target,
+  which is what makes it worth having — it catches a wrong build directory,
+  a missing placeholder, an uninstrumented binary and a sanitizer aborting
+  at startup with the same assertion. `agent/tests/signal_test.py` pins it.
 
 ## Real-world onboarding
 
